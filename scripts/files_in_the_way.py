@@ -14,7 +14,8 @@
 """Stop before the checkout in the current directory is switched over a file git does not track.
 
 Takes the ref that the checkout is switched to. Prints nothing when no file is in the way.
-Otherwise it names the files on stderr and ends with exit 1.
+Otherwise it names the files on stderr and ends with exit 1. It does the same for work in a
+submodule that git would move along with the switch, which it does when `submodule.recurse` is set.
 """
 
 import sys
@@ -25,5 +26,6 @@ import pipeline_ops
 if __name__ == "__main__":
     try:
         pipeline_ops.require_nothing_in_the_way_of_switch(sys.argv[1], Path.cwd())
+        pipeline_ops.require_no_work_in_submodules_that_move(sys.argv[1], Path.cwd())
     except pipeline_ops.PlanError as error:
         pipeline_ops.fail(str(error))

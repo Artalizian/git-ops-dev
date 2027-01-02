@@ -147,7 +147,7 @@ def test_an_https_origin_leaves_the_push_to_the_user(e2e_harness, workspace):
 
     result.assert_complete()
     assert _subjects(workspace, "main..topic") == _TWO_COMMITS
-    assert "git push -u origin topic" in result.node_output("summarize")
+    assert "git push -u origin refs/heads/topic" in result.node_output("summarize")
 
 
 def test_a_broken_check_fails_the_run(e2e_harness, workspace):

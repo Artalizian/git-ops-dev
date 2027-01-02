@@ -25,15 +25,28 @@
   were on none
 - `commit` for another branch also stops during a merge or cherry-pick; it used to switch, drop
   the merge in progress and commit the merged files as an ordinary commit
+- `commit` says where the checkout is when a `post-checkout` hook fails after the run switched the
+  branch or left your main branch. It used to say "Nothing was changed" on the new branch, or to
+  end without a message of its own
+- With `submodule.recurse` set, `commit` stops before it switches to the branch of the run when a
+  submodule that git would move along holds uncommitted changes, a commit that your branch does
+  not record, or a file in the place of a file of its new commit. Git used to discard them
 - `integrate` stops in its first step when a file that git does not track is in the place of a file
   that merging one of the branches would write in the checkout of the target; it used to fail at
   the end, after every merge and test. It no longer deletes what only the folder of a submodule
   holds when a file takes the place of the submodule
 - `integrate` merges the branch when a tag has the same name; it used to merge the commit of the tag
   under the name of the branch
+- `integrate` removes only what its own runs left under `.worktrees/artalized-integrate/`. A new
+  run used to delete every folder there, also a folder or a worktree of your own
 - `optimize` rewrites the branch when a tag has the same name as the branch or as its target. It
   used to stop and say that the branch has no commits or had moved, or to rewrite commits of the
   target along with those of the branch
+- The push commands that `commit`, `integrate`, `optimize` and `rebase` print for you name the
+  branch as `refs/heads/<branch>`, and so does the command of `rebase` that moves your branch to
+  the rebased commits. Git refused the short names when a tag had the same name
+- `rebase` pushes the branch when a tag has the same name; the push used to fail after the branch
+  was rebased in your repository
 
 ## 0.2.0 - 2027-01-02
 

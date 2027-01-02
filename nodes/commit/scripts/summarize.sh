@@ -101,7 +101,7 @@ esac
     printf '  Push          : %s\n' "${PUSH_LINE}"
     if [[ "${PUSH_DISPOSITION:-}" == "skipped-https" ]]; then
         printf '\n'
-        printf '  Push them with: git push -u origin %s\n' "${CURRENT_BRANCH}"
+        printf '  Push them with: git push -u origin refs/heads/%s\n' "${CURRENT_BRANCH}"
     fi
     if [[ "${PUSH_DISPOSITION:-}" == "skipped-detached-head" ]]; then
         printf '\n'

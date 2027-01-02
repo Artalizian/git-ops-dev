@@ -139,10 +139,10 @@ if [ "${REBASED_TIP}" != "${SOURCE_TIP}" ] && [ "${REBASED_TIP}" != "${REBASE_CL
             echo "${LEFT_OUT}" >&2
         fi
         echo "Your files and '${SOURCE_BRANCH}' are unchanged, and the rebased commits are on '${TEMP_BRANCH}'. Whether the branch may go on without these commits is yours to decide. If it may, apply and push the rebase yourself:" >&2
-        echo "  git branch -f ${SOURCE_BRANCH} ${TEMP_BRANCH}" >&2
+        echo "  git branch -f ${SOURCE_BRANCH} refs/heads/${TEMP_BRANCH}" >&2
         echo "  git checkout ${SOURCE_BRANCH}" >&2
         echo "  git branch -d ${TEMP_BRANCH}" >&2
-        echo "  git push --force-with-lease origin ${SOURCE_BRANCH}" >&2
+        echo "  git push --force-with-lease origin refs/heads/${SOURCE_BRANCH}" >&2
         echo "If it may not: ${DELETE_WARNING} Go back with 'git checkout ${SOURCE_BRANCH}' and 'git branch -D ${TEMP_BRANCH}', then run rebase again." >&2
         exit 1
     fi

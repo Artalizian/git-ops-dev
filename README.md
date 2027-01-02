@@ -46,10 +46,29 @@ takes the place of the submodule. The message names the files: move them out of 
 run again. A file that is the same on both branches is not written by the switch and does not stop
 the run.
 
+With `submodule.recurse` set in your git configuration, git moves the submodules along with a
+switch, and it does not look first: it drops uncommitted changes in a submodule, leaves a commit
+there that your branch does not record, and overwrites a file that the submodule does not track. The
+run stops before the switch, with nothing changed, when a submodule that the switch would move holds
+any of these, and names them. A submodule of your checkout that is at the same commit on both
+branches is not moved. Once git moves a submodule, it also resets every submodule inside it, at
+every depth, so the run looks into all of those. A submodule that only the branch of the run has
+counts too, and so does a file in its folder when git would write a file there. Git does not touch a
+submodule that is not active or that has no entry in `.gitmodules`, so work in one does not stop the
+run. Without the setting a switch leaves every submodule as it is.
+
+Git runs your `post-checkout` hook after a switch is done, and reports a hook that fails as a failed
+switch. The run stops then, and says which branch the checkout is on now and which command goes
+back; nothing is committed. Run `commit` again to commit there. The same holds when the run leaves
+your main branch.
+
 The steps run in Artalized's sandbox, which holds none of your logins. The engine pushes for them over
 SSH, with your own SSH setup. When `origin` is an `https` address, `commit` makes the commits and
 prints the push command for you, and `integrate` does the same after you approved the result. `rebase`
 and `optimize` fetch first, so they stop and name the address.
+
+A push command that a run prints names the branch in full, as `refs/heads/<branch>`: git refuses
+the short name when a tag has the same name.
 
 ## Rebasing a branch
 
@@ -276,7 +295,8 @@ pipeline looks for a test command in `Makefile`, `package.json`, `pyproject.toml
   branch has is read as git reads it, so a tag, a commit or `origin/<branch>` can be merged too.
 - A cancelled run, and a run whose agent step failed (no assistant login, for example), leave the
   worktree under `.worktrees/artalized-integrate/`. Continuing the failed run uses it again; a new run
-  removes it.
+  removes it. A new run removes only the worktrees and briefing files that runs of `integrate` left
+  there. A folder, a file or a worktree of your own in that folder is left as it is.
 - Tools in your home folder (`uv`, `npm`, `cargo`) need `artalized project tools approve` first.
 
 ## Install

@@ -123,7 +123,7 @@ fi
         printf '  Scratch       : cleaned up (worktree + %s removed)\n' "${TEMP_BRANCH:-${SOURCE_BRANCH}-optimize}"
     fi
     printf '\n'
-    printf '  Next step     : git push --force-with-lease origin %s\n' "${SOURCE_BRANCH}"
+    printf '  Next step     : git push --force-with-lease origin refs/heads/%s\n' "${SOURCE_BRANCH}"
 }
 
 # Tidy up the run-scoped state file now that the terminal node has consumed it.

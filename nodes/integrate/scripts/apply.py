@@ -77,7 +77,7 @@ def main() -> None:
     if obstacle == "https":
         message += (
             " It is not pushed, because origin is an https address, which needs your own login."
-            f" Push it with: git push origin {target}"
+            f" Push it with: git push origin refs/heads/{target}"
         )
     print(message)
     integration.write_outputs(

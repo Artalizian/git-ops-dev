@@ -1002,6 +1002,10 @@ def test_a_new_run_removes_what_a_cancelled_run_left(e2e_harness, repository):
     repository.branch("alpha", {"alpha.txt": "a\n"})
     stale = repository.path / ".worktrees" / "artalized-integrate" / "0198a000-cancelled"
     repository.git("worktree", "add", "-q", "--detach", str(stale))
+    # A run keeps its state under its key; that is how a new run knows the worktree as a run's.
+    state = repository.path / ".git" / "artalized-integrate" / "0198a000-cancelled"
+    state.mkdir(parents=True)
+    (state / "state.json").write_text('{"key": "0198a000-cancelled"}')
 
     result = _integrate(e2e_harness, "alpha", answers=["reject"])
 

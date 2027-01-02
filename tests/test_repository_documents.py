@@ -311,3 +311,32 @@ def test_readme_says_that_optimize_rewrites_the_branch_and_not_a_tag():
     rewriting = " ".join(_section(README, "Rewriting a branch's history").split())
     assert "A tag with the same name as the branch or as its target changes nothing" in rewriting
     assert "`optimize` rewrites the branch when a tag has the same name" in _unreleased()
+
+
+def test_readme_says_what_commit_does_when_a_hook_fails_after_the_switch():
+    committing = " ".join(_section(README, "Committing").split())
+    assert "reports a hook that fails as a failed switch" in committing
+    assert "says which branch the checkout is on now and which command goes back" in committing
+    assert "`commit` says where the checkout is when a `post-checkout` hook fails" in _unreleased()
+
+
+def test_readme_says_what_commit_does_about_submodules_that_git_moves_along():
+    committing = " ".join(_section(README, "Committing").split())
+    assert "With `submodule.recurse` set in your git configuration" in committing
+    assert "when a submodule that the switch would move holds any of these" in committing
+    assert "Without the setting a switch leaves every submodule as it is" in committing
+    assert "With `submodule.recurse` set, `commit` stops before it switches" in _unreleased()
+
+
+def test_readme_says_what_a_new_integrate_run_removes():
+    integrating = " ".join(_section(README, "Integrating several branches").split())
+    assert "removes only the worktrees and briefing files that runs of `integrate` left" in integrating
+    assert "A folder, a file or a worktree of your own in that folder is left as it is" in integrating
+    assert "`integrate` removes only what its own runs left under" in _unreleased()
+
+
+def test_readme_says_how_a_printed_push_command_names_the_branch():
+    committing = " ".join(_section(README, "Committing").split())
+    assert "names the branch in full, as `refs/heads/<branch>`" in committing
+    assert "print for you name the branch as `refs/heads/<branch>`" in _unreleased()
+    assert "`rebase` pushes the branch when a tag has the same name" in _unreleased()

@@ -98,6 +98,19 @@ remote_branch_ref() {
     fi
 }
 
+# Git runs the `post-checkout` hook after it has switched, and reports a failure
+# of the hook as a failure of the switch. Say where the checkout is, and stop.
+# Args: $1 = what the checkout is on now, $2 = what a new run does,
+#       $3 = the commands that go back, or nothing when no command does.
+stop_after_a_switch_that_was_done() {
+    local way_back=""
+    if [[ -n "$3" ]]; then
+        way_back=", or go back with $3"
+    fi
+    echo "ERROR: the checkout is now on $1, but git reported a failure after the switch; its message is above. A post-checkout hook that fails does that. Your uncommitted changes are still there and nothing was committed. Run commit again $2${way_back}." >&2
+    exit 1
+}
+
 INPUT=$(cat || true)
 
 MESSAGE=$(printf '%s' "${INPUT}" | python3 -c '
@@ -189,7 +202,27 @@ if [[ -n "${TARGET_BRANCH_INPUT}" && "${TARGET_BRANCH_INPUT}" != "${CURRENT_BRAN
         echo "${SWITCH_REFUSED}" >&2
         exit 1
     fi
+    # A branch without a commit is gone once the checkout has left it.
+    WAY_BACK=""
+    if [[ -n "${CURRENT_BRANCH}" ]] && git rev-parse --verify --quiet HEAD >/dev/null; then
+        WAY_BACK="'git switch ${CURRENT_BRANCH}'"
+    elif [[ -z "${CURRENT_BRANCH}" ]]; then
+        WAY_BACK="'git switch --detach $(git rev-parse --short HEAD)'"
+    fi
     if ! git switch "${TARGET_BRANCH_INPUT}" >&2; then
+        if [[ "$(git branch --show-current)" == "${TARGET_BRANCH_INPUT}" ]]; then
+            NOW_ON="'${TARGET_BRANCH_INPUT}'"
+            if [[ "${CREATE_BRANCH}" -eq 1 ]]; then
+                NOW_ON+=", which the run created from '${TARGET_REF#refs/remotes/}'"
+                WAY_BACK+="${WAY_BACK:+ and 'git branch -d ${TARGET_BRANCH_INPUT}'}"
+            fi
+            NEXT_RUN="to commit on '${TARGET_BRANCH_INPUT}'"
+            # The next run does not commit on the main branch, it leaves it.
+            if [[ "${TARGET_BRANCH_INPUT}" == "${MAINLINE_BRANCH}" && "$(read_config_value "mainline_commit_guard_fallback" "detach")" != "allow" ]]; then
+                NEXT_RUN="to go on, which keeps the commit off '${MAINLINE_BRANCH}'"
+            fi
+            stop_after_a_switch_that_was_done "${NOW_ON}" "${NEXT_RUN}" "${WAY_BACK}"
+        fi
         if [[ "${CREATE_BRANCH}" -eq 1 ]]; then
             git branch -D "${TARGET_BRANCH_INPUT}" >&2
         fi
@@ -209,7 +242,13 @@ if git rev-parse --verify --quiet HEAD >/dev/null && [[ "${REBASE_IN_PROGRESS}" 
     case "${FALLBACK}" in
         create-branch|create_branch)
             WORK_BRANCH="work/commit-$(date +%Y%m%d-%H%M%S)"
-            git checkout -b "${WORK_BRANCH}" >&2
+            if ! git checkout -b "${WORK_BRANCH}" >&2; then
+                if [[ "$(git branch --show-current)" == "${WORK_BRANCH}" ]]; then
+                    stop_after_a_switch_that_was_done "the new branch '${WORK_BRANCH}', which the run created to keep the commit off '${MAINLINE_BRANCH}'" "to commit on '${WORK_BRANCH}'" "'git switch ${MAINLINE_BRANCH}' and 'git branch -d ${WORK_BRANCH}'"
+                fi
+                echo "ERROR: could not create the branch '${WORK_BRANCH}' to keep the commit off '${MAINLINE_BRANCH}'; git's message above says why. The checkout is still on '${MAINLINE_BRANCH}'." >&2
+                exit 1
+            fi
             GUARD_ACTION="create-branch:${WORK_BRANCH}"
             CURRENT_BRANCH="${WORK_BRANCH}"
             echo "Mainline guard: was on protected '${MAINLINE_BRANCH}', created and switched to '${WORK_BRANCH}'." >&2
@@ -218,7 +257,13 @@ if git rev-parse --verify --quiet HEAD >/dev/null && [[ "${REBASE_IN_PROGRESS}" 
             echo "Mainline guard: committing on '${MAINLINE_BRANCH}', which .artalized/config.json allows." >&2
             ;;
         detach|*)
-            git checkout --detach >&2
+            if ! git checkout --detach >&2; then
+                if [[ -z "$(git branch --show-current)" ]]; then
+                    stop_after_a_switch_that_was_done "no branch, which keeps the commit off '${MAINLINE_BRANCH}'" "to commit there" "'git switch ${MAINLINE_BRANCH}'"
+                fi
+                echo "ERROR: could not leave '${MAINLINE_BRANCH}' to keep the commit off it; git's message above says why. The checkout is still on '${MAINLINE_BRANCH}'." >&2
+                exit 1
+            fi
             GUARD_ACTION="detach"
             CURRENT_BRANCH=""
             echo "Mainline guard: was on protected '${MAINLINE_BRANCH}', detached HEAD so the commit does not land on mainline." >&2

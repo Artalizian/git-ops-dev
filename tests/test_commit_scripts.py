@@ -32,6 +32,7 @@ happy-path engine run alone would not exercise:
 
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -1084,3 +1085,636 @@ def test_the_default_remote_of_the_checkout_comes_first(repo, tmp_path, other):
 
     assert result.returncode == 0, result.stderr
     _assert_on_target_tracking(repo, "up", ours.stdout.strip())
+
+
+# --- a switch that git reports as failed after it is done ------------------------
+
+_FAILING_HOOK = "echo 'hook: tool missing' >&2\nexit 3\n"
+_SWITCH_DONE = (
+    "ERROR: the checkout is now on {now_on}, but git reported a failure after the switch; its "
+    "message is above. A post-checkout hook that fails does that. Your uncommitted changes are "
+    "still there and nothing was committed. Run commit again to commit {commits}{way_back}.\n"
+)
+
+
+def _assert_stopped_after_the_switch(result, repo: Path, message: str, branch: str) -> None:
+    assert result.returncode == 1, result.stdout
+    assert result.stdout == ""
+    assert result.stderr.endswith(message), result.stderr
+    assert "Nothing was changed" not in result.stderr
+    assert _git(["branch", "--show-current"], cwd=repo).stdout.strip() == branch
+    assert (repo / "seed.txt").read_text() == "seed\nchanged\n"
+    assert not _state_path(repo).exists()
+
+
+@pytest.mark.parametrize("start", ["work", "no branch"])
+def test_a_hook_that_fails_after_the_switch_does_not_make_the_run_say_nothing_changed(repo, start):
+    _target_with(repo, "local.cfg")
+    way_back = "'git switch work'"
+    if start == "no branch":
+        _git(["checkout", "--detach"], cwd=repo)
+        commit = _git(["rev-parse", "--short", "HEAD"], cwd=repo).stdout.strip()
+        way_back = f"'git switch --detach {commit}'"
+    _install_hook(repo, "post-checkout", _FAILING_HOOK)
+
+    result = _switch_to_target(repo)
+
+    message = _SWITCH_DONE.format(
+        now_on="'target'", commits="on 'target'", way_back=f", or go back with {way_back}"
+    )
+    _assert_stopped_after_the_switch(result, repo, message, "target")
+    again = _switch_to_target(repo)
+    assert _last_stdout_line(again) == "has-changes"
+
+
+def test_a_branch_that_the_run_created_is_named_when_a_hook_fails_after_the_switch(repo, tmp_path):
+    _target_only_on(repo, tmp_path, "origin")
+    _install_hook(repo, "post-checkout", _FAILING_HOOK)
+
+    result = _switch_to_target(repo)
+
+    message = _SWITCH_DONE.format(
+        now_on="'target', which the run created from 'origin/target'",
+        commits="on 'target'",
+        way_back=", or go back with 'git switch work' and 'git branch -d target'",
+    )
+    _assert_stopped_after_the_switch(result, repo, message, "target")
+    assert "cannot delete branch" not in result.stderr
+
+
+def test_no_way_back_is_named_to_a_branch_that_had_no_commit(repo):
+    _target_with(repo, "local.cfg")
+    _git(["checkout", "--orphan", "empty"], cwd=repo)
+    _git(["rm", "--quiet", "-r", "--force", "."], cwd=repo)
+    (repo / "new.txt").write_text("to commit\n")
+    _install_hook(repo, "post-checkout", _FAILING_HOOK)
+
+    result = _run(
+        [_script("check-preconditions.sh")],
+        cwd=repo,
+        input_text=json.dumps({"target_branch": "target"}),
+        check=False,
+    )
+
+    assert result.returncode == 1, result.stdout
+    message = _SWITCH_DONE.format(now_on="'target'", commits="on 'target'", way_back="")
+    assert result.stderr.endswith(message), result.stderr
+    assert _git(["branch", "--show-current"], cwd=repo).stdout.strip() == "target"
+    assert (repo / "new.txt").read_text() == "to commit\n"
+
+
+@pytest.mark.parametrize("fallback", ["detach", "create-branch"])
+def test_a_hook_that_fails_when_the_run_leaves_the_main_branch_is_reported(repo, fallback):
+    _git(["branch", "-m", "work", "main"], cwd=repo)
+    (repo / ".artalized").mkdir()
+    (repo / ".artalized" / "config.json").write_text(
+        json.dumps({"mainline_commit_guard_fallback": fallback})
+    )
+    _install_hook(repo, "post-checkout", _FAILING_HOOK)
+    (repo / "seed.txt").write_text("seed\nchanged\n")
+
+    result = _run([_script("check-preconditions.sh")], cwd=repo, input_text="{}", check=False)
+
+    branch = _git(["branch", "--show-current"], cwd=repo).stdout.strip()
+    if fallback == "detach":
+        message = _SWITCH_DONE.format(
+            now_on="no branch, which keeps the commit off 'main'",
+            commits="there",
+            way_back=", or go back with 'git switch main'",
+        )
+    else:
+        assert branch.startswith("work/commit-")
+        message = _SWITCH_DONE.format(
+            now_on=f"the new branch '{branch}', which the run created to keep the commit off 'main'",
+            commits=f"on '{branch}'",
+            way_back=f", or go back with 'git switch main' and 'git branch -d {branch}'",
+        )
+    _assert_stopped_after_the_switch(result, repo, message, branch)
+
+
+def test_a_switch_that_git_refuses_still_says_that_nothing_changed(repo, tmp_path):
+    _target_with(repo, "seed.txt")
+    _git(["remote", "add", "origin", str(tmp_path / "origin.git")], cwd=repo)
+    _git(["update-ref", "refs/remotes/origin/target", "refs/heads/target"], cwd=repo)
+    _git(["branch", "--quiet", "-D", "target"], cwd=repo)
+    _install_hook(repo, "post-checkout", _FAILING_HOOK)
+
+    stderr = _switch_and_assert_nothing_changed(repo, "target")
+
+    assert _refused_by_git("target") in stderr
+
+
+# --- submodules that git moves along with the switch ------------------------------
+
+_ALLOW = ["-c", "protocol.file.allow=always"]
+_IDENTITY = ["-c", "user.name=Test", "-c", "user.email=test@example.com"]
+_SUBMODULE_WORK = (
+    "has `submodule.recurse` set, so the switch would also move its submodules, and git would "
+    "discard this there without asking: {named}. Commit that work, or move the files out of the "
+    "submodule, then run again. Nothing was changed"
+)
+
+
+def _commit_in(directory: Path, name: str, content: str) -> str:
+    """Commit the file *name* in the repository at *directory* and return the commit."""
+    (directory / name).write_text(content)
+    _git(["add", "--force", name], cwd=directory)
+    _git([*_IDENTITY, "commit", "--quiet", "-m", f"chore: {name}"], cwd=directory)
+    return _git(["rev-parse", "HEAD"], cwd=directory).stdout.strip()
+
+
+def _move_submodule(directory: Path, path: str, commit: str) -> None:
+    """Commit, in the repository at *directory*, that its submodule *path* is at *commit*."""
+    _git(["fetch", "--quiet"], cwd=directory / path)
+    _git(["checkout", "--quiet", commit], cwd=directory / path)
+    _git(["add", path], cwd=directory)
+    _git([*_IDENTITY, "commit", "--quiet", "-m", f"chore: move {path}"], cwd=directory)
+
+
+def _submodule_that_the_target_moves(repo: Path, tmp_path: Path) -> Path:
+    """Add a submodule `lib`, and a branch `target` on which it is at a commit with `build.log`.
+
+    The checkout stays on `work`, with the submodule at the commit that `work` records.
+    """
+    source = tmp_path / "source"
+    _git(["init", "--quiet", str(source)], cwd=tmp_path)
+    first = _commit_in(source, "inside.txt", "tracked\n")
+    second = _commit_in(source, "build.log", "tracked\n")
+    _git([*_ALLOW, "submodule", "--quiet", "add", str(source), "lib"], cwd=repo)
+    _move_submodule(repo, "lib", first)
+    _git(["checkout", "--quiet", "-b", "target"], cwd=repo)
+    _move_submodule(repo, "lib", second)
+    _git(["checkout", "--quiet", "work"], cwd=repo)
+    _git(["checkout", "--quiet", first], cwd=repo / "lib")
+    assert _git(["status", "--porcelain"], cwd=repo).stdout == ""
+    return repo / "lib"
+
+
+def _work_in(lib: Path, kind: str) -> str:
+    """Put work of the given kind into the submodule and return how the refusal names it."""
+    if kind == "own commit":
+        _commit_in(lib, "own.txt", _MINE)
+        return "lib (is at another commit than the branch you are on records)"
+    if kind == "changed file":
+        (lib / "inside.txt").write_text(_MINE)
+        return "lib (has uncommitted changes)"
+    if kind == "ignored file":
+        _ignore(lib, "build.log")
+    (lib / "build.log").write_text(_MINE)
+    return "lib/build.log"
+
+
+def _everything_in(lib: Path) -> str:
+    """The commit of the submodule, its status with ignored files, and its diff."""
+    return "".join(
+        _git(arguments, cwd=lib).stdout
+        for arguments in (["rev-parse", "HEAD"], ["status", "--porcelain", "--ignored"], ["diff"])
+    )
+
+
+@pytest.mark.parametrize("kind", ["ignored file", "untracked file", "changed file", "own commit"])
+def test_work_in_a_submodule_that_git_would_move_along_stops_the_switch(repo, tmp_path, kind):
+    lib = _submodule_that_the_target_moves(repo, tmp_path)
+    _git(["config", "submodule.recurse", "true"], cwd=repo)
+    named = _work_in(lib, kind)
+    before = _everything_in(lib)
+
+    result = _switch_to_target(repo)
+
+    assert result.returncode == 1, result.stdout
+    expected = _SUBMODULE_WORK.format(named=named)
+    if kind == "own commit":
+        expected = expected.replace(
+            "Commit that work, or move the files out of the submodule",
+            "Record it in the branch you are on",
+        )
+    assert f"{repo} {expected}" in " ".join(result.stderr.split())
+    assert _git(["branch", "--show-current"], cwd=repo).stdout.strip() == "work"
+    assert _everything_in(lib) == before
+    assert (repo / "seed.txt").read_text() == "seed\nchanged\n"
+
+
+def test_work_in_a_submodule_inside_a_submodule_stops_the_switch(repo, tmp_path):
+    inner_source, source = tmp_path / "inner-source", tmp_path / "source"
+    for directory in (inner_source, source):
+        _git(["init", "--quiet", str(directory)], cwd=tmp_path)
+    inner_first = _commit_in(inner_source, "inside.txt", "tracked\n")
+    inner_second = _commit_in(inner_source, "build.log", "tracked\n")
+    _git([*_ALLOW, "submodule", "--quiet", "add", str(inner_source), "inner"], cwd=source)
+    _move_submodule(source, "inner", inner_first)
+    first = _git(["rev-parse", "HEAD"], cwd=source).stdout.strip()
+    _move_submodule(source, "inner", inner_second)
+    second = _git(["rev-parse", "HEAD"], cwd=source).stdout.strip()
+    _git([*_ALLOW, "submodule", "--quiet", "add", str(source), "lib"], cwd=repo)
+    _move_submodule(repo, "lib", first)
+    _git(["checkout", "--quiet", "-b", "target"], cwd=repo)
+    _move_submodule(repo, "lib", second)
+    _git(["checkout", "--quiet", "work"], cwd=repo)
+    _git(["checkout", "--quiet", first], cwd=repo / "lib")
+    _git([*_ALLOW, "submodule", "--quiet", "update", "--init", "--recursive"], cwd=repo)
+    _git(["config", "submodule.recurse", "true"], cwd=repo)
+    inner = repo / "lib" / "inner"
+    _ignore(inner, "build.log")
+    (inner / "build.log").write_text(_MINE)
+
+    result = _switch_to_target(repo)
+
+    assert result.returncode == 1, result.stdout
+    named = _SUBMODULE_WORK.format(named="lib/inner/build.log")
+    assert f"{repo} {named}" in " ".join(result.stderr.split())
+    assert _git(["branch", "--show-current"], cwd=repo).stdout.strip() == "work"
+    assert (inner / "build.log").read_text() == _MINE
+
+
+def test_a_submodule_without_work_in_the_way_follows_the_switch(repo, tmp_path):
+    lib = _submodule_that_the_target_moves(repo, tmp_path)
+    _git(["config", "submodule.recurse", "true"], cwd=repo)
+    _ignore(lib, "*.tmp")
+    (lib / "notes.txt").write_text(_MINE)
+    (lib / "scratch.tmp").write_text(_MINE)
+
+    result = _switch_to_target(repo)
+
+    assert result.returncode == 0, result.stderr
+    assert _git(["branch", "--show-current"], cwd=repo).stdout.strip() == "target"
+    assert (lib / "build.log").read_text() == "tracked\n"
+    assert (lib / "notes.txt").read_text() == _MINE
+    assert (lib / "scratch.tmp").read_text() == _MINE
+
+
+@pytest.mark.parametrize("kind", ["ignored file", "changed file", "own commit"])
+def test_without_the_setting_a_switch_leaves_the_submodule_and_its_work(repo, tmp_path, kind):
+    lib = _submodule_that_the_target_moves(repo, tmp_path)
+    _work_in(lib, kind)
+    before = _everything_in(lib)
+
+    result = _switch_to_target(repo)
+
+    assert result.returncode == 0, result.stderr
+    assert _git(["branch", "--show-current"], cwd=repo).stdout.strip() == "target"
+    assert _everything_in(lib) == before
+
+
+@pytest.mark.parametrize("kind", ["ignored file", "changed file", "own commit"])
+def test_work_in_a_submodule_that_both_branches_have_alike_is_taken_along(repo, tmp_path, kind):
+    lib = _submodule_that_the_target_moves(repo, tmp_path)
+    _git(["branch", "alike", "work"], cwd=repo)
+    _git(["config", "submodule.recurse", "true"], cwd=repo)
+    _work_in(lib, kind)
+    before = _everything_in(lib)
+
+    result = _switch_to_target(repo, "alike")
+
+    assert result.returncode == 0, result.stderr
+    assert _git(["branch", "--show-current"], cwd=repo).stdout.strip() == "alike"
+    assert _everything_in(lib) == before
+
+
+# --- the push command that the summary prints -------------------------------------
+
+
+def test_the_printed_push_command_works_when_a_tag_has_the_name_of_the_branch(repo, tmp_path):
+    remote = tmp_path / "remote.git"
+    _git(["init", "--quiet", "--bare", str(remote)], cwd=tmp_path)
+    url = "https://example.invalid/shop.git"
+    _git(["remote", "add", "origin", url], cwd=repo)
+    _git(["tag", "work"], cwd=repo)
+    _commit_one_file(repo)
+    # As in the sandbox, where the engine rewrites the origin to its own helper.
+    sandbox = {
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "url.artalized::origin.insteadOf",
+        "GIT_CONFIG_VALUE_0": url,
+    }
+    assert _validate(repo, sandbox) == {"can_push": False, "branch": "work"}
+    summary = _run([_script("summarize.sh")], cwd=repo, input_text="{}").stdout
+    printed = [line.split(": ", 1)[1] for line in summary.splitlines() if "Push them with" in line]
+    assert printed == ["git push -u origin refs/heads/work"]
+    _git(["remote", "set-url", "origin", str(remote)], cwd=repo)
+
+    _run(printed[0].split(), cwd=repo)
+
+    pushed = _git(["rev-parse", "refs/heads/work"], cwd=remote).stdout
+    assert pushed == _git(["rev-parse", "refs/heads/work"], cwd=repo).stdout
+    assert _git(["tag", "--list"], cwd=remote).stdout == ""
+    assert _git(["config", "branch.work.merge"], cwd=repo).stdout.strip() == "refs/heads/work"
+
+
+# --- submodules inside a submodule that moves -------------------------------------
+
+
+def _submodule_with_one_inside(repo: Path, tmp_path: Path) -> Path:
+    """Add a submodule `lib` that moves on `target`, with `lib/inner` alike on both branches.
+
+    Returns the folder of the inner one.
+    """
+    inner_source, source = tmp_path / "inner-source", tmp_path / "source"
+    for directory in (inner_source, source):
+        _git(["init", "--quiet", str(directory)], cwd=tmp_path)
+    _commit_in(inner_source, "inside.txt", "tracked\n")
+    _git([*_ALLOW, "submodule", "--quiet", "add", str(inner_source), "inner"], cwd=source)
+    _git([*_IDENTITY, "commit", "--quiet", "-m", "chore: inner"], cwd=source)
+    first = _git(["rev-parse", "HEAD"], cwd=source).stdout.strip()
+    second = _commit_in(source, "more.txt", "tracked\n")
+    _git([*_ALLOW, "submodule", "--quiet", "add", str(source), "lib"], cwd=repo)
+    _move_submodule(repo, "lib", first)
+    _git(["checkout", "--quiet", "-b", "target"], cwd=repo)
+    _move_submodule(repo, "lib", second)
+    _git(["checkout", "--quiet", "work"], cwd=repo)
+    _git(["checkout", "--quiet", first], cwd=repo / "lib")
+    _git([*_ALLOW, "submodule", "--quiet", "update", "--init", "--recursive"], cwd=repo)
+    _git(["config", "submodule.recurse", "true"], cwd=repo)
+    assert _git(["status", "--porcelain"], cwd=repo).stdout == ""
+    return repo / "lib" / "inner"
+
+
+@pytest.mark.parametrize("kind", ["changed file", "staged file", "own commit"])
+def test_work_inside_a_moved_submodule_stops_the_switch_also_where_the_commit_stays(
+    repo, tmp_path, kind
+):
+    inner = _submodule_with_one_inside(repo, tmp_path)
+    named = "lib/inner (has uncommitted changes)"
+    if kind == "own commit":
+        _commit_in(inner, "own.txt", _MINE)
+        named = "lib/inner (is at another commit than the branch you are on records)"
+    else:
+        (inner / "inside.txt").write_text(_MINE)
+    if kind == "staged file":
+        _git(["add", "inside.txt"], cwd=inner)
+    before = _everything_in(inner)
+
+    result = _switch_to_target(repo)
+
+    assert result.returncode == 1, result.stdout
+    assert f"without asking: {named}. " in " ".join(result.stderr.split())
+    assert _git(["branch", "--show-current"], cwd=repo).stdout.strip() == "work"
+    assert _everything_in(inner) == before
+
+
+# --- a submodule that only the branch of the run records --------------------------
+
+
+def _submodule_only_on_the_target(repo: Path, tmp_path: Path) -> Path:
+    """Add a submodule `lib` on the branch `target` only, and leave it populated on `work`."""
+    source = tmp_path / "source"
+    _git(["init", "--quiet", str(source)], cwd=tmp_path)
+    _commit_in(source, "inside.txt", "tracked\n")
+    _commit_in(source, "build.log", "tracked\n")
+    _git(["checkout", "--quiet", "-b", "target"], cwd=repo)
+    _git([*_ALLOW, "submodule", "--quiet", "add", str(source), "lib"], cwd=repo)
+    _git([*_IDENTITY, "commit", "--quiet", "-m", "chore: add lib"], cwd=repo)
+    # Without the setting git leaves the folder of the submodule as it is.
+    _git(["checkout", "--quiet", "work"], cwd=repo)
+    return repo / "lib"
+
+
+def _assert_refused_for_submodule_work(result, repo: Path, named: str) -> None:
+    assert result.returncode == 1, result.stdout
+    assert f"without asking: {named}. " in " ".join(result.stderr.split())
+
+
+@pytest.mark.parametrize("kind", ["changed file", "untracked file", "ignored file", "own commit"])
+def test_work_in_a_populated_submodule_that_only_the_target_records_stops_the_switch(
+    repo, tmp_path, kind
+):
+    lib = _submodule_only_on_the_target(repo, tmp_path)
+    _git(["config", "submodule.recurse", "true"], cwd=repo)
+    commit = _git(["rev-parse", "target:lib"], cwd=repo).stdout.strip()
+    elsewhere = (
+        f"lib (is at another commit than {commit[:12]}, which the branch you switch to records)"
+    )
+    named = f"lib (has uncommitted changes; the branch you switch to records {commit[:12]})"
+    if kind == "own commit":
+        _commit_in(lib, "own.txt", _MINE)
+        named = elsewhere
+    elif kind == "changed file":
+        (lib / "inside.txt").write_text(_MINE)
+    else:
+        # The commit before has no `build.log`, so git does not track the file there.
+        _git(["checkout", "--quiet", "HEAD~1"], cwd=lib)
+        if kind == "ignored file":
+            _ignore(lib, "build.log")
+        (lib / "build.log").write_text(_MINE)
+        named = f"{elsewhere}, lib/build.log"
+    before = _everything_in(lib)
+
+    result = _switch_to_target(repo)
+
+    _assert_refused_for_submodule_work(result, repo, named)
+    assert (
+        "In that submodule, keep your work on a branch, move the named files out, and check out "
+        "the commit named above, then run again."
+    ) in " ".join(result.stderr.split())
+    assert _everything_in(lib) == before
+
+    _follow_the_advice(lib, tmp_path, kind, commit)
+    again = _switch_to_target(repo)
+
+    assert again.returncode == 0, again.stderr
+    assert _git(["branch", "--show-current"], cwd=repo).stdout.strip() == "target"
+
+
+def _follow_the_advice(lib: Path, tmp_path: Path, kind: str, commit: str) -> None:
+    """Do in the submodule what the refusal says."""
+    if kind in ("changed file", "own commit"):
+        _git(["checkout", "--quiet", "-b", "keep"], cwd=lib)
+    if kind == "changed file":
+        _git([*_IDENTITY, "commit", "--quiet", "--all", "-m", "chore: keep"], cwd=lib)
+    if kind in ("untracked file", "ignored file"):
+        (lib / "build.log").rename(tmp_path / "build.log")
+    _git(["checkout", "--quiet", commit], cwd=lib)
+
+
+def _leftover_folder(repo: Path, tmp_path: Path, name: str) -> Path:
+    """Leave a folder `lib` without a repository on `work`, with the file *name* in it."""
+    lib = _submodule_only_on_the_target(repo, tmp_path)
+    shutil.rmtree(lib)
+    lib.mkdir()
+    (lib / name).write_text(_MINE)
+    _git(["config", "submodule.recurse", "true"], cwd=repo)
+    return lib
+
+
+@pytest.mark.parametrize("repository", ["kept", "gone"])
+def test_a_file_in_the_folder_of_a_submodule_that_the_target_adds_stops_the_switch(
+    repo, tmp_path, repository
+):
+    lib = _leftover_folder(repo, tmp_path, "build.log")
+    if repository == "gone":
+        shutil.rmtree(repo / ".git" / "modules")
+
+    result = _switch_to_target(repo)
+
+    _assert_refused_for_submodule_work(result, repo, "lib/build.log")
+    assert (lib / "build.log").read_text() == _MINE
+
+
+def test_another_file_in_the_folder_of_a_submodule_that_the_target_adds_is_taken_along(
+    repo, tmp_path
+):
+    lib = _leftover_folder(repo, tmp_path, "notes.txt")
+
+    result = _switch_to_target(repo)
+
+    assert result.returncode == 0, result.stderr
+    assert (lib / "notes.txt").read_text() == _MINE
+
+
+def test_work_in_a_submodule_stops_the_switch_from_a_branch_without_a_commit(repo, tmp_path):
+    lib = _submodule_only_on_the_target(repo, tmp_path)
+    _git(["config", "submodule.recurse", "true"], cwd=repo)
+    _git(["checkout", "--quiet", "--orphan", "empty"], cwd=repo)
+    _git(["rm", "--quiet", "-r", "--cached", "."], cwd=repo)
+    (repo / "seed.txt").unlink()
+    (lib / "inside.txt").write_text(_MINE)
+
+    result = _run(
+        [_script("check-preconditions.sh")],
+        cwd=repo,
+        input_text=json.dumps({"target_branch": "target"}),
+        check=False,
+    )
+
+    commit = _git(["rev-parse", "target:lib"], cwd=repo).stdout.strip()[:12]
+    named = f"lib (has uncommitted changes; the branch you switch to records {commit})"
+    _assert_refused_for_submodule_work(result, repo, named)
+    assert (lib / "inside.txt").read_text() == _MINE
+
+
+def test_work_in_a_submodule_that_only_the_new_commit_of_a_submodule_records_stops_the_switch(
+    repo, tmp_path
+):
+    inner_source, source = tmp_path / "inner-source", tmp_path / "source"
+    for directory in (inner_source, source):
+        _git(["init", "--quiet", str(directory)], cwd=tmp_path)
+    _commit_in(inner_source, "inside.txt", "tracked\n")
+    first = _commit_in(source, "inside.txt", "tracked\n")
+    _git([*_ALLOW, "submodule", "--quiet", "add", str(inner_source), "inner"], cwd=source)
+    _git([*_IDENTITY, "commit", "--quiet", "-m", "chore: inner"], cwd=source)
+    second = _git(["rev-parse", "HEAD"], cwd=source).stdout.strip()
+    _git([*_ALLOW, "submodule", "--quiet", "add", str(source), "lib"], cwd=repo)
+    _move_submodule(repo, "lib", first)
+    _git(["checkout", "--quiet", "-b", "target"], cwd=repo)
+    _move_submodule(repo, "lib", second)
+    _git([*_ALLOW, "submodule", "--quiet", "update", "--init", "--recursive"], cwd=repo)
+    # Without the setting git leaves the folder of the inner one as it is.
+    _git(["checkout", "--quiet", "work"], cwd=repo)
+    _git(["checkout", "--quiet", first], cwd=repo / "lib")
+    _git(["config", "submodule.recurse", "true"], cwd=repo)
+    inner = repo / "lib" / "inner"
+    (inner / "inside.txt").write_text(_MINE)
+
+    result = _switch_to_target(repo)
+
+    commit = _git(["rev-parse", "HEAD"], cwd=inner).stdout.strip()[:12]
+    named = f"lib/inner (has uncommitted changes; the branch you switch to records {commit})"
+    _assert_refused_for_submodule_work(result, repo, named)
+    assert (inner / "inside.txt").read_text() == _MINE
+
+
+# --- submodules that git leaves alone ---------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "setting", [("submodule.lib.active", "false"), ("submodule.active", "elsewhere")]
+)
+def test_work_in_a_submodule_that_is_not_active_is_taken_along(repo, tmp_path, setting):
+    lib = _submodule_that_the_target_moves(repo, tmp_path)
+    _git(["config", "submodule.recurse", "true"], cwd=repo)
+    if setting[0] == "submodule.active":
+        _git(["config", "--unset", "submodule.lib.active"], cwd=repo, check=False)
+    _git(["config", *setting], cwd=repo)
+    (lib / "inside.txt").write_text(_MINE)
+    before = _everything_in(lib)
+
+    result = _switch_to_target(repo)
+
+    assert result.returncode == 0, result.stderr
+    assert _git(["branch", "--show-current"], cwd=repo).stdout.strip() == "target"
+    assert _everything_in(lib) == before
+
+
+def test_work_in_a_repository_without_an_entry_in_gitmodules_is_taken_along(repo):
+    lib = repo / "lib"
+    _git(["init", "--quiet", str(lib)], cwd=repo)
+    first = _commit_in(lib, "inside.txt", "tracked\n")
+    _git(["add", "lib"], cwd=repo)
+    _git([*_IDENTITY, "commit", "--quiet", "-m", "chore: embedded"], cwd=repo)
+    _git(["checkout", "--quiet", "-b", "target"], cwd=repo)
+    _commit_in(lib, "more.txt", "tracked\n")
+    _git(["add", "lib"], cwd=repo)
+    _git([*_IDENTITY, "commit", "--quiet", "-m", "chore: move"], cwd=repo)
+    _git(["checkout", "--quiet", "work"], cwd=repo)
+    _git(["checkout", "--quiet", first], cwd=lib)
+    _git(["config", "submodule.recurse", "true"], cwd=repo)
+    (lib / "inside.txt").write_text(_MINE)
+    before = _everything_in(lib)
+
+    result = _switch_to_target(repo)
+
+    assert result.returncode == 0, result.stderr
+    assert _git(["branch", "--show-current"], cwd=repo).stdout.strip() == "target"
+    assert _everything_in(lib) == before
+
+
+# --- a hook that fails after the switch to the main branch ------------------------
+
+
+@pytest.mark.parametrize("fallback", ["detach", "create-branch", "allow"])
+def test_the_message_says_what_a_new_run_does_when_the_target_is_the_main_branch(repo, fallback):
+    _git(["branch", "main"], cwd=repo)
+    (repo / ".artalized").mkdir()
+    (repo / ".artalized" / "config.json").write_text(
+        json.dumps({"mainline_commit_guard_fallback": fallback})
+    )
+    _install_hook(repo, "post-checkout", _FAILING_HOOK)
+    (repo / "seed.txt").write_text("seed\nchanged\n")
+
+    result = _run(
+        [_script("check-preconditions.sh")],
+        cwd=repo,
+        input_text=json.dumps({"target_branch": "main"}),
+        check=False,
+    )
+
+    goes_on = "to go on, which keeps the commit off 'main'"
+    if fallback == "allow":
+        goes_on = "to commit on 'main'"
+    assert result.returncode == 1, result.stdout
+    assert result.stderr.endswith(
+        f"Run commit again {goes_on}, or go back with 'git switch work'.\n"
+    ), result.stderr
+
+
+def test_a_clean_submodule_that_is_already_where_the_switch_takes_it_is_not_refused(repo, tmp_path):
+    lib = _submodule_that_the_target_moves(repo, tmp_path)
+    _git(["config", "submodule.recurse", "true"], cwd=repo)
+    moves_to = _git(["rev-parse", "target:lib"], cwd=repo).stdout.strip()
+    _git(["checkout", "--quiet", moves_to], cwd=lib)
+
+    result = _run(
+        [_script("check-preconditions.sh")],
+        cwd=repo,
+        input_text=json.dumps({"target_branch": "target"}),
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert _git(["branch", "--show-current"], cwd=repo).stdout.strip() == "target"
+    assert _git(["rev-parse", "HEAD"], cwd=lib).stdout.strip() == moves_to
+
+
+def test_a_file_in_the_folder_of_a_moved_submodule_without_a_repository_stops_the_switch(
+    repo, tmp_path
+):
+    lib = _submodule_that_the_target_moves(repo, tmp_path)
+    _git(["config", "submodule.recurse", "true"], cwd=repo)
+    shutil.rmtree(lib)
+    lib.mkdir()
+    # The file is the same in both commits, and git still writes it.
+    (lib / "inside.txt").write_text(_MINE)
+
+    result = _switch_to_target(repo)
+
+    _assert_refused_for_submodule_work(result, repo, "lib/inside.txt")
+    assert (lib / "inside.txt").read_text() == _MINE

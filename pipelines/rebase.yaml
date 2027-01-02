@@ -135,7 +135,7 @@ pipeline:
         echo "$answer"
         # Failing here is what keeps the push step from running.
         if [ "$answer" != "yes" ]; then
-          echo "Push not approved, so nothing was pushed. The source branch is rebased in this repository; to push it later, run 'git push --force-with-lease origin <source branch>'." >&2
+          echo "Push not approved, so nothing was pushed. The source branch is rebased in this repository; to push it later, run 'git push --force-with-lease origin refs/heads/<source branch>'." >&2
           exit 1
         fi
       outputs:

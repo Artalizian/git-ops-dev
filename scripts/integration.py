@@ -199,8 +199,17 @@ def remove_worktree(worktree: Path) -> None:
     pipeline_ops.git("worktree", "prune")
 
 
+def _is_key_of_a_run(name: str) -> bool:
+    """Say whether a run of this repository keeps its state under *name*.
+
+    A run saves its state in its first step, before it opens a worktree, and
+    names the worktree and the briefing after the same key.
+    """
+    return bool(re.fullmatch(r"[\w-]+", name)) and (state_directory(name) / "state.json").is_file()
+
+
 def remove_stale_worktrees() -> None:
-    """Remove what cancelled or broken runs left behind.
+    """Remove what cancelled or broken runs left behind, and nothing else in that folder.
 
     The pipeline's run lane admits one run at a time, so while a new run surveys, no
     other run of it is working or waiting.
@@ -208,9 +217,14 @@ def remove_stale_worktrees() -> None:
     parent = _worktree_parent()
     if parent.is_dir():
         for path in parent.iterdir():
-            if path.is_dir():
+            # No run makes a link, and removing through one would leave the folder.
+            if path.is_symlink():
+                continue
+            if path.is_dir() and _is_key_of_a_run(path.name):
                 remove_worktree(path)
-            elif path.name.endswith("-briefing.md"):
+            elif path.name.endswith("-briefing.md") and _is_key_of_a_run(
+                path.name.removesuffix("-briefing.md")
+            ):
                 path.unlink(missing_ok=True)
 
 

@@ -73,7 +73,7 @@ git ls-remote --exit-code --heads origin "refs/heads/${TARGET_BRANCH}" >/dev/nul
 if [ "${ASKED_ORIGIN}" -eq 2 ]; then
     echo "PRECONDITION FAILED: target branch '${TARGET_BRANCH}' does not exist on origin. Nothing was changed." >&2
     if git show-ref --verify --quiet "refs/heads/${TARGET_BRANCH}"; then
-        echo "It exists in this repository only. Push it with 'git push origin ${TARGET_BRANCH}', or name a target that origin has, then run rebase again." >&2
+        echo "It exists in this repository only. Push it with 'git push origin refs/heads/${TARGET_BRANCH}', or name a target that origin has, then run rebase again." >&2
     else
         echo "Name a target that origin has, then run rebase again." >&2
     fi

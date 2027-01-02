@@ -17,5 +17,6 @@ set -euo pipefail
 
 SOURCE_BRANCH="${ARTALIZED_INPUT_source_branch}"
 
-git push --force-with-lease origin "${SOURCE_BRANCH}"
+# A tag can have the name of the branch; git refuses the short name then.
+git push --force-with-lease origin "refs/heads/${SOURCE_BRANCH}"
 echo "Force-pushed '${SOURCE_BRANCH}' to remote with lease."

@@ -385,3 +385,96 @@ def test_a_conflict_elsewhere_counts_only_the_files_that_the_merge_writes(
     assert changed or state_of(repository)["branches"]["alpha"]["collisions"] == {"main": ["app.txt"]}
     assert (in_the_way_of_merging("alpha", repository, "conf") in said(completed)) is changed
     assert (repository / "conf").read_text() == MINE
+
+
+# --- the folder of the run's worktrees -----------------------------------------
+
+
+def _worktrees(repository: Path) -> Path:
+    return repository / ".worktrees" / "artalized-integrate"
+
+
+def test_a_new_run_leaves_what_no_run_made_in_the_folder_of_its_worktrees(repository: Path) -> None:
+    branch(repository, "alpha", {"alpha.txt": "a\n"})
+    folder = _worktrees(repository)
+    (folder / "notes").mkdir(parents=True)
+    (folder / "notes" / "todo.txt").write_text(MINE)
+    (folder / "plan.txt").write_text(MINE)
+    (folder / "notes-briefing.md").write_text(MINE)
+    git(repository, "worktree", "add", "--quiet", "-b", "mine", str(folder / "mine"))
+    (folder / "mine" / "wip.txt").write_text(MINE)
+
+    completed = survey(repository, "alpha", check_only="true")
+
+    assert completed.returncode == 0, completed.stderr
+    kept = ("notes/todo.txt", "plan.txt", "notes-briefing.md", "mine/wip.txt")
+    assert [(folder / name).read_text() for name in kept] == [MINE] * 4
+    assert f"{folder / 'mine'} " in git(repository, "worktree", "list")
+    assert git(repository, "-C", str(folder / "mine"), "branch", "--show-current") == "mine"
+
+
+def test_a_new_run_removes_the_worktree_and_the_briefing_of_an_earlier_run(repository: Path) -> None:
+    branch(repository, "alpha", {"alpha.txt": "a\n"})
+    folder = _worktrees(repository)
+    earlier = repository / ".git" / "artalized-integrate" / "run-0"
+    earlier.mkdir(parents=True)
+    (earlier / "state.json").write_text(json.dumps({"key": "run-0"}))
+    git(repository, "worktree", "add", "--quiet", "--detach", str(folder / "run-0"))
+    (folder / "run-0-briefing.md").write_text("a conflict\n")
+
+    completed = survey(repository, "alpha", check_only="true")
+
+    assert completed.returncode == 0, completed.stderr
+    assert not (folder / "run-0").exists()
+    assert not (folder / "run-0-briefing.md").exists()
+    assert len(git(repository, "worktree", "list").splitlines()) == 1
+
+
+# --- the push command that the last step prints ----------------------------------
+
+
+def test_the_printed_push_command_works_when_a_tag_has_the_name_of_the_target(
+    repository: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    remote = tmp_path / "remote.git"
+    url = "https://example.invalid/shop.git"
+    git(tmp_path, "init", "--quiet", "--bare", str(remote))
+    git(repository, "remote", "add", "origin", url)
+    # As in the sandbox, where the engine rewrites the origin to its own helper.
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "url.artalized::origin.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", url)
+    branch(repository, "alpha", {"alpha.txt": "a\n"})
+    git(repository, "tag", "main")
+    assert survey(repository, "alpha").returncode == 0
+
+    completed = approve(repository, "refs/heads/alpha")
+
+    assert completed.returncode == 0, completed.stderr
+    printed = completed.stdout.strip().split("Push it with: ", 1)[1]
+    assert printed == "git push origin refs/heads/main"
+    git(repository, "remote", "set-url", "origin", str(remote))
+    git(repository, *printed.split()[1:])
+    assert git(remote, "rev-parse", "refs/heads/main") == git(repository, "rev-parse", "alpha")
+    assert git(remote, "tag", "--list") == ""
+
+
+def test_a_new_run_does_not_follow_a_link_out_of_the_folder_of_its_worktrees(
+    repository: Path, tmp_path: Path
+) -> None:
+    branch(repository, "alpha", {"alpha.txt": "a\n"})
+    folder = _worktrees(repository)
+    folder.mkdir(parents=True)
+    mine = tmp_path / "mine"
+    git(repository, "worktree", "add", "--quiet", "-b", "mine", str(mine))
+    (mine / "wip.txt").write_text(MINE)
+    earlier = repository / ".git" / "artalized-integrate" / "run-0"
+    earlier.mkdir(parents=True)
+    (earlier / "state.json").write_text(json.dumps({"key": "run-0"}))
+    (folder / "run-0").symlink_to(mine)
+
+    completed = survey(repository, "alpha", check_only="true")
+
+    assert completed.returncode == 0, completed.stderr
+    assert (mine / "wip.txt").read_text() == MINE
+    assert (folder / "run-0").is_symlink()

@@ -365,7 +365,7 @@ class TestGitOptimizeWorktreeIsolation:
         assert "verified identical" in summary  # tree-integrity confirmation
         assert "feat(auth): add login form with validation" in summary
         assert "feat(db): add database schema with migrations" in summary
-        assert f"git push --force-with-lease origin {feature}" in summary
+        assert f"git push --force-with-lease origin refs/heads/{feature}" in summary
         # The terminal node consumed the shared run-state file.
         assert not _state_path(local).exists()
 
@@ -1086,7 +1086,7 @@ class TestDemoSandboxSeeder:
         # consumes the run-state file (left in place by cleanup-side-branch).
         assert "6 commits -> 2 commits" in summary
         assert "feature/payments" in summary
-        assert "git push --force-with-lease origin feature/payments" in summary
+        assert "git push --force-with-lease origin refs/heads/feature/payments" in summary
         assert not _state_path(ws).exists()
 
 
@@ -1640,6 +1640,19 @@ class TestOptimizeUsesTheBranchWhenATagHasItsName:
 
         assert _subjects_of_the_branch(local, feature) == _REWRITTEN
         assert f"Source branch : {feature}\n" in summary.stdout
+
+    def test_the_printed_push_command_works_when_a_tag_has_the_name_of_the_branch(self, git_repo):
+        local, feature, env = git_repo
+        _git(["tag", feature, "master"], cwd=local)
+        summary = _run_full_rewrite(local, env, source_branch=feature).stdout
+        printed = [line.split(": ", 1)[1] for line in summary.splitlines() if "Next step" in line]
+        assert printed == [f"git push --force-with-lease origin refs/heads/{feature}"]
+
+        _run(printed[0].split(), cwd=local)
+
+        refs = (f"refs/heads/{feature}", f"refs/remotes/origin/{feature}")
+        rewritten, pushed = _git(["rev-parse", *refs], cwd=local).stdout.split()
+        assert pushed == rewritten
 
     def test_without_a_tag_the_run_names_the_branches_as_before(self, git_repo):
         local, feature, env = git_repo

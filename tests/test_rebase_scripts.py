@@ -1191,10 +1191,10 @@ def test_without_a_run_id_the_first_step_stops_before_anything_changes(workspace
 # step compares the commits; these tests do by hand what such an agent does.
 
 _BY_HAND = [
-    ["git", "branch", "-f", "feature", "feature-rebase"],
+    ["git", "branch", "-f", "feature", "refs/heads/feature-rebase"],
     ["git", "checkout", "feature"],
     ["git", "branch", "-d", "feature-rebase"],
-    ["git", "push", "--force-with-lease", "origin", "feature"],
+    ["git", "push", "--force-with-lease", "origin", "refs/heads/feature"],
 ]
 
 
@@ -1265,8 +1265,12 @@ def test_a_rebase_that_lost_commits_is_not_applied(workspace, how):
     assert (workspace / ".git" / _STATE).exists()
 
 
-def test_the_printed_commands_apply_a_rebase_that_left_commits_out(workspace):
+@pytest.mark.parametrize("tag", ["", "feature", "feature-rebase"])
+def test_the_printed_commands_apply_a_rebase_that_left_commits_out(workspace, tag):
     _conflict_with_master(workspace)
+    if tag:
+        # Git refuses a short name that a tag shares, or reads it as the tag.
+        _git("tag", tag, "master~1", cwd=workspace)
     _run_to_the_agent(workspace)
     _lose_the_commits(workspace, "every commit skipped")
     result = _step("apply-to-working.sh", workspace)
@@ -1276,7 +1280,8 @@ def test_the_printed_commands_apply_a_rebase_that_left_commits_out(workspace):
         subprocess.run(command, cwd=workspace, capture_output=True, check=True)
 
     target = _git("rev-parse", "origin/master", cwd=workspace)
-    assert _git("rev-parse", "feature", "origin/feature", cwd=workspace).split() == [target] * 2
+    refs = ("refs/heads/feature", "refs/remotes/origin/feature")
+    assert _git("rev-parse", *refs, cwd=workspace).split() == [target] * 2
     assert _git("branch", "--show-current", cwd=workspace) == "feature"
     assert _git("branch", "--list", "feature-rebase", cwd=workspace) == ""
 
@@ -1440,7 +1445,7 @@ def test_a_target_that_origin_does_not_have_stops_the_first_step(workspace, targ
     missing = "target branch 'release' does not exist on origin. Nothing was changed."
     assert missing in result.stderr
     assert "unknown revision" not in result.stderr
-    push = "It exists in this repository only. Push it with 'git push origin release'"
+    push = "It exists in this repository only. Push it with 'git push origin refs/heads/release'"
     assert (push in result.stderr) == (target_is == "in this repository only")
     assert "name a target that origin has, then run rebase again." in result.stderr.lower()
     assert _git("branch", "--show-current", cwd=workspace) == "master"
@@ -1914,3 +1919,43 @@ def test_a_lock_file_that_cannot_be_opened_is_said_in_our_words(workspace, scrip
     )
     assert unopened in result.stderr
     assert _refs_and_checkout(workspace) == before
+
+
+# --- A tag with the name of the branch ------------------------------------------------------------
+#
+# Git refuses to push a short name that a branch and a tag share.
+
+
+def test_the_command_that_pushes_a_target_works_when_a_tag_has_its_name(workspace):
+    _git("branch", "release", "master", cwd=workspace)
+    _git("tag", "release", "master", cwd=workspace)
+    result, _ = _check(workspace, "feature", target="release")
+    assert result.returncode == 1
+    printed = re.search(r"Push it with '(git push [^']+)'", result.stderr)
+    assert printed, result.stderr
+
+    subprocess.run(printed.group(1).split(), cwd=workspace, capture_output=True, check=True)
+
+    assert _check(workspace, "feature", target="release")[0].returncode == 0
+
+
+def test_the_rebased_branch_is_pushed_although_a_tag_has_its_name(workspace):
+    _git("tag", "feature", "master", cwd=workspace)
+    directory = _run_to_the_apply(workspace)
+    assert _step("apply-to-working.sh", directory).returncode == 0
+
+    result = _step(
+        "push-to-remote.sh", directory, changes={"ARTALIZED_INPUT_source_branch": "feature"}
+    )
+
+    assert result.returncode == 0, result.stderr
+    refs = ("refs/heads/feature", "refs/remotes/origin/feature")
+    rebased, pushed = _git("rev-parse", *refs, cwd=workspace).split()
+    assert pushed == rebased
+    remote = workspace.parent / "remote.git"
+    assert _git("tag", "--list", cwd=remote) == ""
+
+
+def test_the_command_for_a_push_that_was_not_approved_names_the_branch_in_full():
+    pipeline = (_SCRIPTS.parents[2] / "pipelines" / "rebase.yaml").read_text()
+    assert "'git push --force-with-lease origin refs/heads/<source branch>'" in pipeline

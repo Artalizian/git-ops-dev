@@ -510,11 +510,11 @@ def _listed(*arguments: str, directory: Path | None = None) -> set[str]:
     return {os.fsdecode(entry) for entry in completed.stdout.split(b"\0") if entry}
 
 
-def _tree_paths(tree: str) -> tuple[set[str], set[str]]:
+def _tree_paths(tree: str, directory: Path | None = None) -> tuple[set[str], set[str]]:
     """Return the paths of the files in *tree* and, apart from them, of its submodules."""
     files: set[str] = set()
     submodules: set[str] = set()
-    for entry in _listed("ls-tree", "-r", "-z", "--full-tree", tree):
+    for entry in _listed("ls-tree", "-r", "-z", "--full-tree", tree, directory=directory):
         head, path = entry.split("\t", 1)
         (submodules if head.split()[1] == "commit" else files).add(path)
     return files, submodules
@@ -781,14 +781,254 @@ def require_nothing_in_the_way_of_switch(ref: str, directory: Path) -> None:
     top = Path(git("rev-parse", "--show-toplevel", directory=directory).rstrip("\n"))
     files, submodules = _tree_paths(ref)
     if git_status("rev-parse", "--verify", "--quiet", "HEAD", directory=top).returncode == 0:
-        differing = _listed(
-            # A setting of the user's can hide a submodule from `git diff`.
-            "diff", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", "HEAD", ref,
-            directory=top,
-        )
+        differing = _differing_paths(top, "HEAD", ref)
         files &= differing
         submodules &= differing
     _refuse_files_in_the_way(top, files, submodules)
+
+
+def _differing_paths(top: Path, old: str, new: str) -> set[str]:
+    """Return the paths that differ between two commits of the checkout at *top*."""
+    return _listed(
+        # A setting of the user's can hide a submodule from `git diff`.
+        "diff", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", old, new,
+        directory=top,
+    )
+
+
+def require_no_work_in_submodules_that_move(ref: str, directory: Path) -> None:
+    """Refuse to switch the checkout at *directory* to *ref* when git would discard work in a submodule.
+
+    With `submodule.recurse` set, a switch also moves each submodule whose
+    commit differs between `HEAD` and *ref*, and with it every submodule inside
+    that one. Git does not look first: it drops uncommitted changes there,
+    leaves a commit that the branch does not record, and overwrites a file that
+    the submodule does not track. Without the setting a switch leaves every
+    submodule as it is.
+    """
+    top = Path(git("rev-parse", "--show-toplevel", directory=directory).rstrip("\n"))
+    recurses = git_status("config", "--type=bool", "--get", "submodule.recurse", directory=top)
+    has_commit = git_status("rev-parse", "--verify", "--quiet", "HEAD", directory=top)
+    if recurses.stdout.strip() != "true":
+        return
+    # Without a commit at `HEAD`, every submodule of *ref* is new to the checkout.
+    old = "HEAD" if has_commit.returncode == 0 else None
+    found = _work_in_moved_submodules(top, old, ref)
+    if not found:
+        return
+    named = ", ".join(found[:_NAMED_FILES_IN_THE_WAY])
+    if len(found) > _NAMED_FILES_IN_THE_WAY:
+        named += f" and {len(found) - _NAMED_FILES_IN_THE_WAY} more"
+    raise PlanError(
+        f"{top} has `submodule.recurse` set, so the switch would also move its submodules, and "
+        f"git would discard this there without asking: {named}. {_advice_for(found)}, then run "
+        "again. Nothing was changed"
+    )
+
+
+def _advice_for(found: list[str]) -> str:
+    """Say what to do about the work in *found*.
+
+    A commit of a submodule that the branch has only needs to be recorded. A
+    submodule that only the branch of the run records has to be at its commit.
+    """
+    if any("the branch you switch to records" in entry for entry in found):
+        return (
+            "In that submodule, keep your work on a branch, move the named files out, and check "
+            "out the commit named above"
+        )
+    committed = sum(entry.endswith("than the branch you are on records)") for entry in found)
+    if committed == len(found):
+        return "Record it in the branch you are on"
+    if committed:
+        return (
+            "Record a commit of a submodule in the branch you are on, commit other work, or move "
+            "the files out of the submodule"
+        )
+    return "Commit that work, or move the files out of the submodule"
+
+
+def _recorded_submodules(checkout: Path, commit: str) -> dict[str, str]:
+    """Return the commit that *commit* records for each submodule, by its path."""
+    recorded: dict[str, str] = {}
+    for entry in _listed("ls-tree", "-r", "-z", "--full-tree", commit, directory=checkout):
+        head, path = entry.split("\t", 1)
+        if head.split()[1] == "commit":
+            recorded[path] = head.split()[2]
+    return recorded
+
+
+def _work_in_moved_submodules(
+    checkout: Path, old: str | None, new: str | None, *, inside_moved: bool = False
+) -> list[str]:
+    """Return what a switch of *checkout* from *old* to *new* discards in its submodules.
+
+    At the top, git moves a submodule whose commit differs between the two, also
+    one that only *new* records. Inside a moved submodule (*inside_moved*) it
+    resets every one, also one whose commit stays. *old* is None when *checkout*
+    has no commit, and *new* is None when it is removed. Paths are relative to
+    *checkout*.
+    """
+    records = _recorded_submodules(checkout, old) if old else {}
+    moves_to = _recorded_submodules(checkout, new) if new else {}
+    found: list[str] = []
+    for path in sorted(records.keys() | moves_to.keys()):
+        recorded, target = records.get(path), moves_to.get(path)
+        if not inside_moved and recorded == target:
+            continue
+        if not _is_moved_by_git(checkout, path, new if target else old, new):
+            continue
+        folder = checkout / path
+        if (folder / ".git").exists():
+            entries = _work_in_submodule(folder, recorded, target)
+        elif target and _is_folder(folder):
+            entries = _files_in_unpopulated_submodule(checkout, path, new, target)
+        else:
+            entries = []
+        found += [f"{path}{entry}" for entry in entries]
+    return found
+
+
+def _is_moved_by_git(checkout: Path, path: str, commit: str, new: str | None) -> bool:
+    """Say whether git touches the submodule at *path* when it switches *checkout* to *new*.
+
+    Git leaves one alone that has no entry in `.gitmodules` or that is not
+    active. `submodule.<name>.active` decides that, else the paths that
+    `submodule.active` names, else whether `submodule.<name>.url` is set.
+    *commit* is one that records the submodule.
+    """
+    name = _submodule_name(checkout, path, new)
+    if name is None:
+        return False
+    flag = git_status(
+        "config", "--type=bool", "--get", f"submodule.{name}.active", directory=checkout
+    )
+    if flag.returncode == 0:
+        return flag.stdout.strip() == "true"
+    listed = git_status("config", "--null", "--get-all", "submodule.active", directory=checkout)
+    patterns = [pattern for pattern in listed.stdout.split("\0") if pattern]
+    if patterns:
+        return path in _paths_matching(checkout, commit, patterns)
+    url = git_status("config", "--get", f"submodule.{name}.url", directory=checkout)
+    return url.returncode == 0
+
+
+def _paths_matching(checkout: Path, commit: str, patterns: list[str]) -> set[str]:
+    """Return the paths of *commit* that match the pathspecs *patterns*, as git reads them."""
+    empty_tree = git("hash-object", "-t", "tree", os.devnull, directory=checkout).strip()
+    return _listed(
+        "diff-tree", "-r", "--name-only", "--ignore-submodules=none", "-z", empty_tree, commit,
+        "--", *patterns,
+        directory=checkout,
+    )
+
+
+def _work_in_submodule(folder: Path, recorded: str | None, moves_to: str | None) -> list[str]:
+    """Return what moving the submodule at *folder* from *recorded* to *moves_to* discards.
+
+    Each entry continues the path of the submodule: a reason in brackets, or a
+    slash and a file or a submodule inside it. *recorded* is None when the
+    branch that is left does not record the submodule. *moves_to* is None when
+    the submodule is removed; git then keeps the files that it does not track.
+    """
+    head = git_status("rev-parse", "--verify", "--quiet", "HEAD", directory=folder).stdout.strip()
+    # One that is already where it moves to stays there.
+    elsewhere = head not in (recorded or moves_to, moves_to)
+    if elsewhere and recorded:
+        return [" (is at another commit than the branch you are on records)"]
+    # Git refuses the switch itself when the submodule does not have the commit.
+    known = moves_to is None or git_status(
+        "cat-file", "-e", f"{moves_to}^{{commit}}", directory=folder
+    ).returncode == 0
+    found = []
+    if elsewhere:
+        found.append(
+            f" (is at another commit than {moves_to[:12]}, which the branch you switch to records)"
+        )
+    if _has_changes_of_its_own(folder):
+        found.append(
+            " (has uncommitted changes)" if recorded
+            else f" (has uncommitted changes; the branch you switch to records {moves_to[:12]})"
+        )
+    if not known:
+        return found
+    # All of it is named at once where the user has to check out another commit.
+    if moves_to is not None and (elsewhere or not found):
+        files, submodules = _tree_paths(moves_to, folder)
+        differing = _differing_paths(folder, head, moves_to)
+        in_the_way = files_in_the_way(folder, files & differing, submodules & differing)
+        found += [f"/{entry}" for entry in in_the_way]
+    if elsewhere:
+        return found
+    inner = _work_in_moved_submodules(folder, head, moves_to, inside_moved=True)
+    return found + [f"/{entry}" for entry in inner]
+
+
+def _files_in_unpopulated_submodule(checkout: Path, path: str, ref: str, commit: str) -> list[str]:
+    """Return the files that git overwrites when it fills the folder of a submodule.
+
+    The folder at *path* holds no repository. Git writes every file of *commit*,
+    which *ref* records there, into it. When the commit cannot be read, every
+    file in the folder counts. Each entry continues the path of the submodule.
+    """
+    folder = checkout / path
+    repository = _module_repository(checkout, path, ref)
+    readable = repository is not None and git_status(
+        "cat-file", "-e", f"{commit}^{{commit}}", directory=repository
+    ).returncode == 0
+    if not readable:
+        return sorted(entry.removeprefix(path) for entry in _entries_below(checkout, path))
+    files, submodules = _tree_paths(commit, repository)
+    in_the_way = {_occupied(folder, file) for file in files}
+    # A folder is where a submodule inside this one belongs.
+    in_the_way |= {
+        place
+        for place in (_occupied(folder, submodule) for submodule in submodules)
+        if place and not _is_folder(folder / place)
+    }
+    return sorted(f"/{place}" for place in in_the_way if place)
+
+
+def _module_repository(checkout: Path, path: str, ref: str) -> Path | None:
+    """Return where git keeps the repository of the submodule at *path*, or None.
+
+    The name of the submodule is read from `.gitmodules` of the checkout, then
+    from the one that *ref* holds.
+    """
+    name = _submodule_name(checkout, path, ref)
+    if name is None:
+        return None
+    git_directory = git("rev-parse", "--absolute-git-dir", directory=checkout).rstrip("\n")
+    repository = Path(git_directory) / "modules" / name
+    return repository if repository.is_dir() else None
+
+
+def _submodule_name(checkout: Path, path: str, ref: str | None) -> str | None:
+    """Return the name that `.gitmodules` gives the submodule at *path*, or None."""
+    sources = [["--file", ".gitmodules"]]
+    if ref:
+        sources.append(["--blob", f"{ref}:.gitmodules"])
+    for source in sources:
+        listed = git_status(
+            "config", *source, "--null", "--get-regexp", r"^submodule\..*\.path$",
+            directory=checkout,
+        )
+        for entry in listed.stdout.split("\0"):
+            key, _, value = entry.partition("\n")
+            if value == path:
+                return key.removeprefix("submodule.").removesuffix(".path")
+    return None
+
+
+def _has_changes_of_its_own(folder: Path) -> bool:
+    """Say whether *folder* has uncommitted changes, apart from work inside its submodules.
+
+    A submodule that is staged at another commit counts. Work that is only
+    inside a submodule is looked up there, by its own name.
+    """
+    staged = git("diff", "--cached", "--name-only", "--ignore-submodules=none", directory=folder)
+    unstaged = git("diff", "--name-only", "--ignore-submodules=all", directory=folder)
+    return bool(staged.strip() or unstaged.strip())
 
 
 def _refuse_files_in_the_way(top: Path, paths: set[str], submodules: set[str]) -> None:
