@@ -135,7 +135,7 @@ fi
 # Resolve the source branch. When omitted, default to the caller's current
 # branch — resolved as a ref, NOT by checking it out.
 if [[ -n "${SOURCE_FROM_INPUT}" ]]; then
-    SOURCE_BRANCH="${SOURCE_FROM_INPUT}"
+    SOURCE_BRANCH=$(local_branch_named "${SOURCE_FROM_INPUT}")
 else
     SOURCE_BRANCH=$(git branch --show-current)
     if [[ -z "${SOURCE_BRANCH}" ]]; then
@@ -155,7 +155,8 @@ if ! git show-ref --verify --quiet "refs/heads/${SOURCE_BRANCH}"; then
     fi
     exit 1
 fi
-SOURCE_REF="${SOURCE_BRANCH}"
+# The branch, also when a tag has its name: git would read the tag.
+SOURCE_REF=$(name_for_git "${SOURCE_BRANCH}" "refs/heads/${SOURCE_BRANCH}")
 
 # The worktree-isolated strategy builds the rewrite on a scratch branch named
 # `<source>-optimize`. A branch with that name that optimize did not create is
@@ -200,7 +201,7 @@ fi
 
 # Resolve the target ref, falling back to a local branch when no origin exists.
 if [[ -n "${TARGET_FROM_INPUT}" ]]; then
-    TARGET_BRANCH="${TARGET_FROM_INPUT}"
+    TARGET_BRANCH=$(local_branch_named "${TARGET_FROM_INPUT}")
 else
     TARGET_BRANCH=$(python3 "$(dirname "${BASH_SOURCE[0]}")/../../../scripts/mainline.py")
 fi

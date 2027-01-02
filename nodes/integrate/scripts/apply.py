@@ -41,6 +41,9 @@ def _fast_forward(target: str, old: str, new: str) -> None:
         "status", "--porcelain", "--untracked-files=no", directory=directory
     ).strip():
         raise pipeline_ops.PlanError(f"{directory} has uncommitted changes; nothing was changed")
+    # What only the folder of a submodule holds goes without a word when a file
+    # takes its place, and the result can hold files that no branch had at the start.
+    pipeline_ops.require_nothing_in_the_way_of([old, new], directory)
     # An ignored file of the user's is not git's to overwrite.
     pipeline_ops.git(
         "merge", "--ff-only", "--no-overwrite-ignore", "--quiet", new, directory=directory

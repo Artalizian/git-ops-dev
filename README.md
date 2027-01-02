@@ -34,6 +34,18 @@ rule for their target. To commit and push on the main branch itself, set this:
 {"mainline_commit_guard_fallback": "allow"}
 ```
 
+A run that is started for another branch than the one you are on first switches the checkout to that
+branch and takes your changes along. The name has to be a branch that exists locally or on a remote:
+the remote that `checkout.defaultRemote` names, then `origin`, otherwise the only remote that has
+it; for a tag or a commit the run stops. It also stops during a merge or cherry-pick; finish or
+abort that first. A tag with the same name as the branch changes nothing: the commits are made on
+the branch, and the branch is pushed. The run also stops, with nothing changed, when a file that git
+does not track in the checkout is in the place of a file of that branch. Git overwrites such a file
+without asking when it is ignored, and deletes what only the folder of a submodule holds when a file
+takes the place of the submodule. The message names the files: move them out of the checkout, then
+run again. A file that is the same on both branches is not written by the switch and does not stop
+the run.
+
 The steps run in Artalized's sandbox, which holds none of your logins. The engine pushes for them over
 SSH, with your own SSH setup. When `origin` is an `https` address, `commit` makes the commits and
 prints the push command for you, and `integrate` does the same after you approved the result. `rebase`
@@ -51,6 +63,10 @@ finished is kept as it is, staged or not: the last step moves the branch without
 While the rebase runs and conflicts are being resolved, do not stage or edit files in that
 checkout: an edit there can stop the run, and a staged file can end up in a rebased commit.
 
+It also stops before it changes anything when the target branch is not on `origin` or this clone
+does not fetch it, and when a file that git does not track, for example an ignored one, is in the
+place of a file that the rebase writes. Git would overwrite such a file without asking.
+
 It stops when a merge, rebase, cherry-pick, revert or bisect is in progress in the checkout, when
 you switched the checkout to another branch, or when the branch got new commits during the run.
 Your branch and your files then stay as they are, and the message says how to go back and run
@@ -61,10 +77,24 @@ fails on something other than a conflict, such as a missing committer identity, 
 refuses or a lock that is held, the run stops with git's own message and does not start the
 agent. When the agent gives up on a conflict, your branch stays as it was.
 
+When conflicts were resolved, the last step compares the rebased commits with the commits of your
+branch before it moves anything. A commit that is no longer there is accepted only when git can
+show that nothing of it is lost: the target has a commit with the same patch (or the rebased
+branch has one), or every file that the commit touched has no conflict with the target, was not
+moved or deleted by the target and is, on the rebased branch, exactly what merging your branch
+into the target gives. A file that your branch renamed later must pass this under its new name
+too. The run then names the commits that are no longer there as commits of their own. Otherwise
+it ends as failed with the list of those commits, and nothing is pushed: whether the branch may
+go on without them is yours to decide, and the message gives the commands that apply and push the
+rebase by hand. A branch that had the target merged into it, instead of being rebased, is not
+applied either. The check does not read how a conflict was resolved; review the rebased commits
+as you would review any change. Its second test needs Git 2.38.
+
 One run works in a checkout at a time. A second run stops in its first step, with nothing
 changed, for as long as the `<branch>-rebase` branch of the first exists. A run that stopped
 leaves that branch behind: the message names the commands that go back, and once the branch is
-gone the next run starts.
+gone the next run starts. Two runs that are started at the same moment take turns in their first
+steps, so that one of them goes on and the other stops.
 
 ## Rewriting a branch's history
 
@@ -76,6 +106,9 @@ stashes.
 It stops, and changes nothing of yours, when a merge, rebase, cherry-pick, revert or bisect is in
 progress on the branch, or when the branch got new commits during the run. Finish or abort the
 operation, then run `optimize` again.
+
+A tag with the same name as the branch or as its target changes nothing: the branch is rewritten,
+from where it left the target branch.
 
 The branch has to exist locally. For a branch that is only on `origin`, `optimize` stops in its
 first step and names the `git branch` command that creates it. By default the new commits are built
@@ -231,7 +264,16 @@ pipeline looks for a test command in `Makefile`, `package.json`, `pyproject.toml
   `test.each` title, for example, is not. Weakened assertions are not detected. Above the agent's
   diff of such a file the report says "their assertions are not compared", or, where no test names
   were recognized, "neither the tests nor their assertions were compared"; read that diff.
-- Only the approved commit is pushed. A file of yours that git ignores is never overwritten.
+- Only the approved commit is pushed.
+- Where the target is open in a checkout, the fast-forward writes its files there. The run stops in
+  its first step, with nothing merged, when a file that git does not track in that checkout is in
+  the place of a file that merging one of the branches would write, and names that branch. The
+  fast-forward looks again right before it writes. So a file of yours that git ignores is never
+  overwritten, and what only the folder of a submodule holds is never deleted. The message names the
+  files: move them out of the checkout, then run again. A run with `check_only` writes nothing and is
+  not stopped.
+- A tag with the same name as a branch changes nothing: the branch is merged. A name that no local
+  branch has is read as git reads it, so a tag, a commit or `origin/<branch>` can be merged too.
 - A cancelled run, and a run whose agent step failed (no assistant login, for example), leave the
   worktree under `.worktrees/artalized-integrate/`. Continuing the failed run uses it again; a new run
   removes it.

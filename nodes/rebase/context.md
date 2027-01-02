@@ -68,3 +68,16 @@ because the branch is not on top of the target or because the rebase is still in
 the run ends as failed. That is the right outcome for a conflict you could not resolve. Never
 make the branch look rebased to avoid it: do not skip or drop a commit, and do not move the
 branch onto the target by any other means.
+
+The next step also compares the commits of the rebased branch with the commits the branch had.
+Run `git rebase --skip` for a commit only when the target already holds all of its change, so
+that nothing of it is left to apply, and name every commit you skipped in your report, with the
+reason. A commit that is gone while git cannot show that the target holds its change stops the
+run, and the user decides. Never merge the target into the branch: a branch with such a merge
+is not applied.
+
+During the rebase, finish a resolved commit with `git rebase --continue` only. Never use
+`git commit` or `git commit --amend` there: git then writes a new author date, and the next step
+counts the commit as gone. When the subject of a commit starts with `#`, git takes that line for
+a comment and drops it as it continues. Continue such a commit with
+`git -c core.commentChar=';' rebase --continue`.

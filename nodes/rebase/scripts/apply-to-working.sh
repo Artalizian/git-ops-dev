@@ -107,6 +107,47 @@ if ! git merge-base --is-ancestor "${TARGET_TIP}" "${REBASED_TIP}"; then
     exit 1
 fi
 
+# On top of the target is not yet rebased. An agent that resolved conflicts
+# can have merged the target in, which keeps the old commits below the merge,
+# or can have skipped commits, which drops their changes. A commit can be gone
+# with nothing lost, as when the target holds its change or it was squashed into
+# another, so it is refused only when git cannot show that. What git rebased by
+# itself, and a branch that no commit changed, are not looked at.
+LEFT_OUT=""
+if [ "${REBASED_TIP}" != "${SOURCE_TIP}" ] && [ "${REBASED_TIP}" != "${REBASE_CLEAN_TIP:-}" ]; then
+    # Each finding is a line `<kind><TAB><commit>`.
+    if ! FINDINGS=$(python3 "${SCRIPT_DIR}/left-out-commits.py" "${TARGET_TIP}" "${SOURCE_TIP}" "${REBASED_TIP}" "refs/remotes/origin/${TARGET_BRANCH}"); then
+        echo "ERROR: the commits of '${TEMP_BRANCH}' could not be compared with those of '${SOURCE_BRANCH}', so the rebase was not applied. Git's reason is above." >&2
+        echo "Your files and '${SOURCE_BRANCH}' are unchanged. ${DELETE_WARNING} To run rebase again, first go back with 'git checkout ${SOURCE_BRANCH}' and 'git branch -D ${TEMP_BRANCH}'." >&2
+        exit 1
+    fi
+    NOT_ON_TARGET=$(sed -n $'s/^not-on-target\t/  /p' <<<"${FINDINGS}")
+    MISSING=$(sed -n $'s/^missing\t/  /p' <<<"${FINDINGS}")
+    LEFT_OUT=$(sed -n $'s/^nothing-missing\t/  /p' <<<"${FINDINGS}")
+    if [ -n "${NOT_ON_TARGET}" ]; then
+        echo "ERROR: '${SOURCE_BRANCH}' was not rebased: '${TEMP_BRANCH}' contains 'origin/${TARGET_BRANCH}', but these of its commits are not on top of it. That is what merging the target in leaves. Nothing was applied and nothing is pushed." >&2
+        echo "${NOT_ON_TARGET}" >&2
+        echo "Your files and '${SOURCE_BRANCH}' are unchanged. ${DELETE_WARNING} To run rebase again, first go back with 'git checkout ${SOURCE_BRANCH}' and 'git branch -D ${TEMP_BRANCH}'." >&2
+        exit 1
+    fi
+    if [ -n "${MISSING}" ]; then
+        echo "ERROR: the rebase of '${SOURCE_BRANCH}' left out these of its commits, and git cannot show that 'origin/${TARGET_BRANCH}' already holds their changes. Nothing was applied and nothing is pushed." >&2
+        echo "${MISSING}" >&2
+        echo "A commit is also listed when its author, date or subject was changed." >&2
+        if [ -n "${LEFT_OUT}" ]; then
+            echo "These are also not on the rebased branch as commits of their own, but git shows that none of their changes is missing:" >&2
+            echo "${LEFT_OUT}" >&2
+        fi
+        echo "Your files and '${SOURCE_BRANCH}' are unchanged, and the rebased commits are on '${TEMP_BRANCH}'. Whether the branch may go on without these commits is yours to decide. If it may, apply and push the rebase yourself:" >&2
+        echo "  git branch -f ${SOURCE_BRANCH} ${TEMP_BRANCH}" >&2
+        echo "  git checkout ${SOURCE_BRANCH}" >&2
+        echo "  git branch -d ${TEMP_BRANCH}" >&2
+        echo "  git push --force-with-lease origin ${SOURCE_BRANCH}" >&2
+        echo "If it may not: ${DELETE_WARNING} Go back with 'git checkout ${SOURCE_BRANCH}' and 'git branch -D ${TEMP_BRANCH}', then run rebase again." >&2
+        exit 1
+    fi
+fi
+
 # Apply the rebased state to the working branch without writing a file. The
 # checkout is on the temp branch, so its files and its index already are the
 # rebased ones. Only the source branch has to move to the same commit, and the
@@ -141,6 +182,10 @@ rm -f "${STATE_FILE}"
 
 if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
     echo "The uncommitted changes in '${RUN_DIRECTORY}' were kept as they are." >&2
+fi
+if [ -n "${LEFT_OUT}" ]; then
+    echo "These commits of '${SOURCE_BRANCH}' are not on the rebased branch as commits of their own. Git shows that none of their changes is missing:" >&2
+    echo "${LEFT_OUT}" >&2
 fi
 echo "'${SOURCE_BRANCH}' was at ${SOURCE_TIP} before the rebase." >&2
 if [ "${REBASED_TIP}" = "${SOURCE_TIP}" ]; then

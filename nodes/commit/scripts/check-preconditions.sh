@@ -71,6 +71,33 @@ if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
     exit 0
 fi
 
+# Print the ref of the branch <name> on a remote: on the one that
+# `checkout.defaultRemote` names, then on origin, otherwise on the only remote
+# that has it. Prints nothing when no remote or several others do.
+# Args: $1 = the branch name.
+remote_branch_ref() {
+    local name="$1"
+    local reference
+    local found=()
+    local remote
+    for remote in "$(git config checkout.defaultRemote || true)" origin; do
+        reference="refs/remotes/${remote}/${name}"
+        if [[ -n "${remote}" ]] && git show-ref --verify --quiet "${reference}"; then
+            printf '%s\n' "${reference}"
+            return 0
+        fi
+    done
+    while IFS= read -r remote; do
+        reference="refs/remotes/${remote}/${name}"
+        if git show-ref --verify --quiet "${reference}"; then
+            found+=("${reference}")
+        fi
+    done < <(git remote)
+    if [[ ${#found[@]} -eq 1 ]]; then
+        printf '%s\n' "${found[0]}"
+    fi
+}
+
 INPUT=$(cat || true)
 
 MESSAGE=$(printf '%s' "${INPUT}" | python3 -c '
@@ -106,6 +133,13 @@ if [[ "${TARGET_BRANCH_INPUT}" == "HEAD" ]]; then
     TARGET_BRANCH_INPUT=""
 fi
 
+# A caller that lists branches with git's short names gives `heads/<name>` for
+# a branch that shares its name with a tag.
+if [[ -n "${TARGET_BRANCH_INPUT}" ]]; then
+    NAMED_BRANCH=$(python3 "${SCRIPT_DIR}/../../../scripts/local_branch.py" "${TARGET_BRANCH_INPUT}")
+    TARGET_BRANCH_INPUT="${NAMED_BRANCH:-${TARGET_BRANCH_INPUT}}"
+fi
+
 # Rebase / detached-HEAD detection — both suppress the push step later.
 REBASE_IN_PROGRESS=$(rebase_in_progress)
 if [[ -z "${REBASE_IN_PROGRESS}" ]]; then
@@ -125,8 +159,41 @@ if [[ -n "${TARGET_BRANCH_INPUT}" && "${TARGET_BRANCH_INPUT}" != "${CURRENT_BRAN
         echo "ERROR: cannot switch to target branch '${TARGET_BRANCH_INPUT}' while a rebase is in progress." >&2
         exit 1
     fi
-    if ! git checkout "${TARGET_BRANCH_INPUT}" >&2; then
-        echo "ERROR: target branch '${TARGET_BRANCH_INPUT}' does not exist locally or on origin." >&2
+    # `-` is the previous branch to git, and any other such name an option.
+    if [[ "${TARGET_BRANCH_INPUT}" == -* ]]; then
+        echo "ERROR: '${TARGET_BRANCH_INPUT}' is not a branch name. Nothing was changed." >&2
+        exit 1
+    fi
+    # The ref is settled here, so that the check below and the switch are about
+    # the same one. `git switch` takes a branch only: `git checkout` would leave
+    # the checkout on no branch for a tag or a commit.
+    TARGET_REF="refs/heads/${TARGET_BRANCH_INPUT}"
+    CREATE_BRANCH=0
+    if ! git show-ref --verify --quiet "${TARGET_REF}"; then
+        TARGET_REF=$(remote_branch_ref "${TARGET_BRANCH_INPUT}")
+        CREATE_BRANCH=1
+    fi
+    if [[ -z "${TARGET_REF}" ]]; then
+        echo "ERROR: could not switch to target branch '${TARGET_BRANCH_INPUT}'. It has to be a branch that exists locally or on a remote: the remote that checkout.defaultRemote names, then origin, otherwise the only remote that has it. Nothing was changed." >&2
+        exit 1
+    fi
+    # Git overwrites an ignored file that is in the place of a file of the
+    # target, and deletes what only the folder of a submodule holds.
+    if ! python3 "${SCRIPT_DIR}/../../../scripts/files_in_the_way.py" "${TARGET_REF}"; then
+        exit 1
+    fi
+    # The branch is made before any file is written: `git switch --create` writes
+    # the files first, and stops halfway when it then cannot create the branch.
+    SWITCH_REFUSED="ERROR: could not switch to target branch '${TARGET_BRANCH_INPUT}'; git's message above says why. Nothing was changed."
+    if [[ "${CREATE_BRANCH}" -eq 1 ]] && ! git branch --track "${TARGET_BRANCH_INPUT}" "${TARGET_REF}" >&2; then
+        echo "${SWITCH_REFUSED}" >&2
+        exit 1
+    fi
+    if ! git switch "${TARGET_BRANCH_INPUT}" >&2; then
+        if [[ "${CREATE_BRANCH}" -eq 1 ]]; then
+            git branch -D "${TARGET_BRANCH_INPUT}" >&2
+        fi
+        echo "${SWITCH_REFUSED}" >&2
         exit 1
     fi
     CURRENT_BRANCH="${TARGET_BRANCH_INPUT}"

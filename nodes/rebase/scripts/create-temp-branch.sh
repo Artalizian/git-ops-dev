@@ -23,6 +23,12 @@ source "${SCRIPT_DIR}/_rebase-common.sh"
 RUN_DIRECTORY="${ARTALIZED_INPUT_directory}"
 cd "${RUN_DIRECTORY}"
 
+# The first step of another run must not look at this checkout between the
+# checks below and the making of the copy.
+if ! take_rebase_lock "${RUN_DIRECTORY}"; then
+    exit 1
+fi
+
 STATE_FILE=$(rebase_state_file "${RUN_DIRECTORY}")
 if [ ! -f "${STATE_FILE}" ]; then
     echo "ERROR: state file not found at '${STATE_FILE}'. check-preconditions.sh must run first." >&2

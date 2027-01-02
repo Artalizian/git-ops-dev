@@ -59,7 +59,8 @@ if git rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' >/dev/null 2>&1
     PUSH_DISPOSITION="pushed"
 else
     # No upstream set yet: push and set it in one step.
-    PUSH_COMMAND=(git push -u origin "${CURRENT}")
+    # The full name: a tag can have the name of the branch.
+    PUSH_COMMAND=(git push -u origin "refs/heads/${CURRENT}")
     PUSH_DISPOSITION="pushed-set-upstream"
 fi
 if ! "${PUSH_COMMAND[@]}" >&2; then

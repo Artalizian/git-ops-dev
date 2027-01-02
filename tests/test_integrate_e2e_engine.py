@@ -859,15 +859,36 @@ def test_the_final_run_happens_in_a_fresh_worktree(e2e_harness, repository):
     assert "## Tests on the final result\nonce: passed" in _report(result)
 
 
-def test_apply_does_not_overwrite_an_ignored_file_of_the_user(e2e_harness, repository):
+def test_an_ignored_file_of_the_user_stops_the_run_before_anything_is_merged(
+    e2e_harness, repository
+):
     repository.base({".gitignore": ".env\n"})
     repository.branch("alpha", {".env": "from the branch\n"})
     (repository.path / ".env").write_text("secret\n")
 
-    with pytest.raises(Exception, match="would be overwritten"):
+    with pytest.raises(Exception, match="Script node 'survey' .* holds files that git does not"):
         _integrate(e2e_harness, "alpha", answers=["approve"])
 
     assert (repository.path / ".env").read_text() == "secret\n"
+    assert repository.git("branch", "--list", "artalized-integrate/*") == ""
+    assert len(repository.git("worktree", "list").splitlines()) == 1
+
+
+def test_apply_does_not_overwrite_an_ignored_file_of_the_user(e2e_harness, repository):
+    repository.base({".gitignore": ".env\n"})
+    repository.branch("alpha", {".env": "from the branch\n"})
+    before = repository.git("rev-parse", "main")
+
+    def approve(_prompt):
+        (repository.path / ".env").write_text("secret\n")
+        return "approve"
+
+    refusal = pytest.raises(Exception, match="Script node 'apply' .* holds files that git does not")
+    with refusal, _answering(e2e_harness, approve):
+        _integrate(e2e_harness, "alpha")
+
+    assert (repository.path / ".env").read_text() == "secret\n"
+    assert repository.git("rev-parse", "main") == before
 
 
 @pytest.mark.parametrize("meanwhile", ["checkout", "commit"])

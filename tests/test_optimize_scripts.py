@@ -1557,3 +1557,94 @@ class TestOptimizeLeavesOtherBranchesAlone:
         assert not _state_path(local).exists()
         assert not (local / ".git" / "optimize-worktrees").exists()
         assert _git(["branch", "--list", f"{feature}*"], cwd=local).stdout.strip() == ""
+
+
+def _subjects_of_the_branch(local: Path, feature: str) -> list[str]:
+    """Return the subjects of the commits that the branch has and the target branch has not."""
+    return _git(
+        ["log", "--format=%s", f"refs/heads/master..refs/heads/{feature}"], cwd=local
+    ).stdout.splitlines()
+
+
+class TestOptimizeUsesTheBranchWhenATagHasItsName:
+    """Git reads a short name as a tag before it reads it as a branch."""
+
+    @pytest.mark.parametrize("strategy", ["worktree-isolated", "lightweight"])
+    @pytest.mark.parametrize("caller_on", ["source", "master"])
+    def test_a_tag_named_like_the_source_branch_does_not_stop_the_run(
+        self, git_repo, strategy, caller_on
+    ):
+        local, feature, env = git_repo
+        _git(["tag", feature, "master"], cwd=local)
+        if caller_on == "master":
+            _git(["checkout", "master"], cwd=local)
+        tag_commit = _git(["rev-parse", f"refs/tags/{feature}"], cwd=local).stdout
+
+        summary = _run_full_rewrite(local, env, source_branch=feature, strategy=strategy)
+
+        assert _subjects_of_the_branch(local, feature) == _REWRITTEN
+        assert _git(["rev-parse", f"refs/tags/{feature}"], cwd=local).stdout == tag_commit
+        tip = _git(["rev-parse", "--short", f"refs/heads/{feature}"], cwd=local).stdout.strip()
+        assert f"Source now at : {tip}" in summary.stdout
+        assert "History       : 4 commits -> 2 commits" in summary.stdout
+
+    @pytest.mark.parametrize("strategy", ["worktree-isolated", "lightweight"])
+    def test_a_tag_on_the_source_branch_with_its_name_does_not_shorten_the_rewrite(
+        self, git_repo, strategy
+    ):
+        local, feature, env = git_repo
+        _git(["tag", feature, f"refs/heads/{feature}~1"], cwd=local)
+        tree = _git(["rev-parse", f"refs/heads/{feature}^{{tree}}"], cwd=local).stdout
+
+        _run_full_rewrite(local, env, source_branch=feature, strategy=strategy)
+
+        assert _subjects_of_the_branch(local, feature) == _REWRITTEN
+        assert _git(["rev-parse", f"refs/heads/{feature}^{{tree}}"], cwd=local).stdout == tree
+
+    @pytest.mark.parametrize("strategy", ["worktree-isolated", "lightweight"])
+    def test_a_tag_named_like_the_target_does_not_rewrite_commits_of_the_target(
+        self, git_repo_no_origin, strategy
+    ):
+        local, feature, env = git_repo_no_origin
+        _git(["checkout", "master"], cwd=local)
+        (local / "notes.txt").write_text("on the target\n")
+        _git(["add", "notes.txt"], cwd=local)
+        _git(["commit", "-m", "docs: notes on the target"], cwd=local)
+        _git(["checkout", feature], cwd=local)
+        _git(["rebase", "master"], cwd=local)
+        _git(["tag", "master", "refs/heads/master~1"], cwd=local)
+        target_tip = _git(["rev-parse", "refs/heads/master"], cwd=local).stdout.strip()
+
+        summary = _run_full_rewrite(local, env, source_branch=feature, strategy=strategy)
+
+        assert _subjects_of_the_branch(local, feature) == _REWRITTEN
+        merge_base = _git(
+            ["merge-base", "refs/heads/master", f"refs/heads/{feature}"], cwd=local
+        ).stdout.strip()
+        assert merge_base == target_tip
+        assert "History       : 4 commits -> 2 commits" in summary.stdout
+
+    @pytest.mark.parametrize("strategy", ["worktree-isolated", "lightweight"])
+    def test_the_name_git_gives_such_a_branch_is_understood(self, git_repo_no_origin, strategy):
+        local, feature, env = git_repo_no_origin
+        _git(["tag", feature, "master"], cwd=local)
+        _git(["tag", "master", "master"], cwd=local)
+
+        summary = _run_full_rewrite(
+            local,
+            env,
+            source_branch=f"heads/{feature}",
+            target_branch="heads/master",
+            strategy=strategy,
+        )
+
+        assert _subjects_of_the_branch(local, feature) == _REWRITTEN
+        assert f"Source branch : {feature}\n" in summary.stdout
+
+    def test_without_a_tag_the_run_names_the_branches_as_before(self, git_repo):
+        local, feature, env = git_repo
+
+        summary = _run_full_rewrite(local, env, source_branch=feature)
+
+        assert "Target        : master  (ref origin/master)" in summary.stdout
+        assert f"New history (origin/master..{feature}):" in summary.stdout

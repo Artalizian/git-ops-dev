@@ -649,3 +649,438 @@ def test_a_branch_name_is_never_run_as_a_command(repo):
     _validate(repo)
     _run([_script("summarize.sh")], cwd=repo, input_text="{}")
     assert not (repo / "owned").exists()
+
+
+# --- the switch to a target branch ------------------------------------------
+
+_MINE = "my own settings\n"
+_IN_THE_WAY = (
+    "holds files that git does not track there, and the run would overwrite or delete them, "
+    "because the run writes a file in the same place: {named}. Move them out of that directory, "
+    "then run again. Nothing was changed"
+)
+
+
+_NO_SUCH_BRANCH = (
+    "ERROR: could not switch to target branch '{name}'. It has to be a branch that exists locally "
+    "or on a remote: the remote that checkout.defaultRemote names, then origin, otherwise the only "
+    "remote that has it. Nothing was changed."
+)
+
+
+def _target_with(repo: Path, name: str) -> None:
+    """Make a branch `target` that has a file *name*, and leave the checkout on `work`."""
+    _git(["checkout", "-b", "target"], cwd=repo)
+    (repo / name).parent.mkdir(parents=True, exist_ok=True)
+    (repo / name).write_text("tracked\n")
+    _git(["add", "--force", name], cwd=repo)
+    _git(["commit", "-m", f"chore: track {name}"], cwd=repo)
+    _git(["checkout", "work"], cwd=repo)
+
+
+def _ignore(repo: Path, pattern: str) -> None:
+    exclude = _git(["rev-parse", "--git-path", "info/exclude"], cwd=repo).stdout.strip()
+    with (repo / exclude).open("a", encoding="utf-8") as handle:
+        handle.write(f"{pattern}\n")
+
+
+def _switch_to_target(repo: Path, target: str = "target"):
+    """Run the first step with a change to commit and *target* as the branch to commit on."""
+    (repo / "seed.txt").write_text("seed\nchanged\n")
+    return _run(
+        [_script("check-preconditions.sh")],
+        cwd=repo,
+        input_text=json.dumps({"target_branch": target}),
+        check=False,
+    )
+
+
+def _assert_stopped_over(result, repo: Path, named: str) -> None:
+    assert result.returncode == 1, result.stdout
+    assert _IN_THE_WAY.format(named=named) in " ".join(result.stderr.split())
+    assert _git(["branch", "--show-current"], cwd=repo).stdout.strip() == "work"
+    assert (repo / "seed.txt").read_text() == "seed\nchanged\n"
+
+
+@pytest.mark.parametrize(
+    ("tracked", "pattern", "mine", "named"),
+    [
+        ("local.cfg", "local.cfg", "local.cfg", "local.cfg"),
+        ("cache/index.txt", "cache", "cache", "cache"),
+        ("cache", "cache/", "cache/mine.bin", "cache/mine.bin"),
+        ("build/out.txt", "build/", "build/out.txt", "build/out.txt"),
+    ],
+    ids=["file", "file-where-a-folder-has-to-be", "folder-where-a-file-has-to-be", "ignored-folder"],
+)
+def test_an_ignored_file_in_the_place_of_a_file_of_the_target_stops_the_switch(
+    repo, tracked, pattern, mine, named
+):
+    _target_with(repo, tracked)
+    _ignore(repo, pattern)
+    (repo / mine).parent.mkdir(parents=True, exist_ok=True)
+    (repo / mine).write_text(_MINE)
+
+    result = _switch_to_target(repo)
+
+    _assert_stopped_over(result, repo, named)
+    assert (repo / mine).read_text() == _MINE
+
+
+def test_an_untracked_file_in_the_place_of_a_file_of_the_target_is_named(repo):
+    _target_with(repo, "local.cfg")
+    (repo / "local.cfg").write_text(_MINE)
+
+    result = _switch_to_target(repo)
+
+    _assert_stopped_over(result, repo, "local.cfg")
+    assert "exists locally or on a remote" not in result.stderr
+
+
+def test_an_ignored_repository_in_the_place_of_a_file_of_the_target_stops_the_switch(repo):
+    _target_with(repo, "vendor")
+    _ignore(repo, "vendor/")
+    _git(["init", "--quiet", "vendor"], cwd=repo)
+    (repo / "vendor" / "own.txt").write_text(_MINE)
+
+    result = _switch_to_target(repo)
+
+    _assert_stopped_over(result, repo, "vendor/")
+    assert (repo / "vendor" / "own.txt").read_text() == _MINE
+
+
+@pytest.mark.parametrize("taken", ["libs/sub", "libs"])
+@pytest.mark.parametrize("inner", [False, True], ids=["submodule", "submodule-in-a-submodule"])
+def test_an_own_file_in_a_submodule_that_a_file_of_the_target_replaces_stops_the_switch(
+    repo, tmp_path, taken, inner
+):
+    _target_with(repo, taken)
+    allow = ["-c", "protocol.file.allow=always"]
+    identity = ["-c", "user.name=Test", "-c", "user.email=test@example.com"]
+    sources = [tmp_path / "source", tmp_path / "inner-source"]
+    for source in sources:
+        _git(["init", "--quiet", str(source)], cwd=tmp_path)
+        (source / "inside.txt").write_text("tracked\n")
+        _git(["add", "inside.txt"], cwd=source)
+        _git([*identity, "commit", "--quiet", "-m", "chore: inside"], cwd=source)
+    if inner:
+        _git([*allow, "submodule", "--quiet", "add", str(sources[1]), "inner"], cwd=sources[0])
+        _git([*identity, "commit", "--quiet", "-m", "chore: inner"], cwd=sources[0])
+    _git([*allow, "submodule", "--quiet", "add", str(sources[0]), "libs/sub"], cwd=repo)
+    _git(["commit", "--quiet", "-m", "chore: add a submodule"], cwd=repo)
+    _git([*allow, "submodule", "--quiet", "update", "--init", "--recursive"], cwd=repo)
+    own = "libs/sub/inner/own.txt" if inner else "libs/sub/own.txt"
+    (repo / own).write_text(_MINE)
+
+    result = _switch_to_target(repo)
+
+    _assert_stopped_over(result, repo, own)
+    assert (repo / own).read_text() == _MINE
+
+
+def test_an_ignored_file_in_a_linked_worktree_stops_the_switch_there(repo, tmp_path):
+    _target_with(repo, "local.cfg")
+    _git(["checkout", "-b", "parking"], cwd=repo)
+    linked = tmp_path / "linked"
+    _git(["worktree", "add", "--quiet", str(linked), "work"], cwd=repo)
+    _ignore(linked, "local.cfg")
+    (linked / "local.cfg").write_text(_MINE)
+
+    result = _switch_to_target(linked)
+
+    _assert_stopped_over(result, linked, "local.cfg")
+    assert (linked / "local.cfg").read_text() == _MINE
+
+
+def test_files_that_the_target_has_no_file_in_the_place_of_do_not_stop_the_switch(repo):
+    _target_with(repo, "src/app.py")
+    _ignore(repo, "*.log")
+    (repo / "debug.log").write_text(_MINE)
+    (repo / "src").mkdir()
+    (repo / "src" / "trace.log").write_text(_MINE)
+    (repo / "new.txt").write_text("to commit\n")
+
+    result = _switch_to_target(repo)
+
+    assert result.returncode == 0, result.stderr
+    assert _last_stdout_line(result) == "has-changes"
+    assert _git(["branch", "--show-current"], cwd=repo).stdout.strip() == "target"
+    assert (repo / "debug.log").read_text() == _MINE
+    assert (repo / "src" / "trace.log").read_text() == _MINE
+    assert (repo / "new.txt").read_text() == "to commit\n"
+
+
+@pytest.mark.parametrize("given", ["target", "heads/target"])
+def test_a_tag_named_like_the_target_branch_does_not_take_the_checkout_off_it(repo, given):
+    _git(["branch", "target"], cwd=repo)
+    _git(["tag", "target"], cwd=repo)
+
+    result = _switch_to_target(repo, given)
+
+    assert result.returncode == 0, result.stderr
+    assert _git(["symbolic-ref", "HEAD"], cwd=repo).stdout.strip() == "refs/heads/target"
+    assert "CURRENT_BRANCH=target" in _state_path(repo).read_text()
+
+
+def test_the_name_git_gives_the_branch_you_are_on_does_not_switch(repo):
+    """With a tag `work`, git's short name of the branch `work` is `heads/work`."""
+    _git(["tag", "work"], cwd=repo)
+
+    result = _switch_to_target(repo, "heads/work")
+
+    assert result.returncode == 0, result.stderr
+    assert _git(["symbolic-ref", "HEAD"], cwd=repo).stdout.strip() == "refs/heads/work"
+    assert "CURRENT_BRANCH=work" in _state_path(repo).read_text()
+    assert "HEAD_DETACHED=0" in _state_path(repo).read_text()
+
+
+def test_a_tag_is_not_a_branch_to_commit_on(repo):
+    _git(["tag", "v1"], cwd=repo)
+
+    result = _switch_to_target(repo, "v1")
+
+    assert result.returncode == 1, result.stdout
+    assert _NO_SUCH_BRANCH.format(name="v1") in result.stderr
+    assert _git(["symbolic-ref", "HEAD"], cwd=repo).stdout.strip() == "refs/heads/work"
+
+
+def test_the_branch_is_pushed_although_a_tag_has_its_name(repo, tmp_path):
+    remote = tmp_path / "remote.git"
+    _git(["init", "--quiet", "--bare", str(remote)], cwd=tmp_path)
+    _git(["remote", "add", "origin", str(remote)], cwd=repo)
+    _git(["tag", "work"], cwd=repo)
+    _commit_one_file(repo)
+    assert _validate(repo) == {"can_push": True, "branch": "work"}
+
+    result = _run([_script("push.sh")], cwd=repo, input_text="{}", check=False)
+
+    assert result.returncode == 0, result.stderr
+    pushed = _git(["rev-parse", "refs/heads/work"], cwd=remote).stdout
+    assert pushed == _git(["rev-parse", "refs/heads/work"], cwd=repo).stdout
+    assert _git(["tag", "--list"], cwd=remote).stdout == ""
+
+
+def _target_only_on(repo: Path, tmp_path: Path, *remotes: str) -> str:
+    """Push a branch `target` that has `local.cfg` to *remotes*, delete it here, return its commit."""
+    _target_with(repo, "local.cfg")
+    commit = _git(["rev-parse", "refs/heads/target"], cwd=repo).stdout.strip()
+    for remote in remotes:
+        bare = tmp_path / f"{remote}.git"
+        _git(["init", "--quiet", "--bare", str(bare)], cwd=tmp_path)
+        _git(["remote", "add", remote, str(bare)], cwd=repo)
+        _git(["push", "--quiet", remote, "target"], cwd=repo)
+    _git(["branch", "--quiet", "-D", "target"], cwd=repo)
+    return commit
+
+
+def _assert_on_target_tracking(repo: Path, remote: str, commit: str) -> None:
+    assert _git(["symbolic-ref", "HEAD"], cwd=repo).stdout.strip() == "refs/heads/target"
+    assert _git(["rev-parse", "HEAD"], cwd=repo).stdout.strip() == commit
+    assert _git(["config", "branch.target.remote"], cwd=repo).stdout.strip() == remote
+    assert _git(["config", "branch.target.merge"], cwd=repo).stdout.strip() == "refs/heads/target"
+
+
+@pytest.mark.parametrize("remotes", [("origin",), ("upstream",), ("origin", "upstream")], ids="+".join)
+def test_a_branch_that_is_only_on_a_remote_is_created_from_it(repo, tmp_path, remotes):
+    commit = _target_only_on(repo, tmp_path, *remotes)
+
+    result = _switch_to_target(repo)
+
+    assert result.returncode == 0, result.stderr
+    _assert_on_target_tracking(repo, remotes[0], commit)
+
+
+@pytest.mark.parametrize("remote", ["origin", "upstream"])
+def test_an_ignored_file_stops_the_switch_to_a_branch_that_is_only_on_a_remote(
+    repo, tmp_path, remote
+):
+    _target_only_on(repo, tmp_path, remote)
+    _ignore(repo, "local.cfg")
+    (repo / "local.cfg").write_text(_MINE)
+
+    result = _switch_to_target(repo)
+
+    _assert_stopped_over(result, repo, "local.cfg")
+    assert (repo / "local.cfg").read_text() == _MINE
+
+
+def test_a_tag_named_like_a_branch_of_origin_does_not_stop_the_switch(repo, tmp_path):
+    commit = _target_only_on(repo, tmp_path, "origin")
+    _git(["tag", "target"], cwd=repo)
+
+    result = _switch_to_target(repo)
+
+    assert result.returncode == 0, result.stderr
+    _assert_on_target_tracking(repo, "origin", commit)
+
+
+def test_a_branch_that_two_remotes_other_than_origin_have_is_not_chosen_between(repo, tmp_path):
+    _target_only_on(repo, tmp_path, "first", "second")
+
+    result = _switch_to_target(repo)
+
+    assert result.returncode == 1, result.stdout
+    assert _NO_SUCH_BRANCH.format(name="target") in result.stderr
+    assert _git(["symbolic-ref", "HEAD"], cwd=repo).stdout.strip() == "refs/heads/work"
+
+
+@pytest.mark.parametrize("given", ["-", "--detach"])
+def test_a_name_that_starts_with_a_dash_is_not_a_branch_to_switch_to(repo, given):
+    _target_with(repo, "local.cfg")
+    _git(["checkout", "--quiet", "target"], cwd=repo)
+    _git(["checkout", "--quiet", "work"], cwd=repo)
+    _ignore(repo, "local.cfg")
+    (repo / "local.cfg").write_text(_MINE)
+
+    result = _switch_to_target(repo, given)
+
+    assert result.returncode == 1, result.stdout
+    assert f"ERROR: '{given}' is not a branch name. Nothing was changed." in result.stderr
+    assert _git(["symbolic-ref", "HEAD"], cwd=repo).stdout.strip() == "refs/heads/work"
+    assert (repo / "local.cfg").read_text() == _MINE
+
+
+def test_a_switch_during_a_merge_is_stopped_and_leaves_the_merge(repo):
+    _target_with(repo, "src/app.py")
+    _git(["branch", "side", "target"], cwd=repo)
+    _git(["merge", "--quiet", "--no-ff", "--no-commit", "side"], cwd=repo)
+
+    result = _switch_to_target(repo)
+
+    assert result.returncode == 1, result.stdout
+    assert (
+        "ERROR: could not switch to target branch 'target'; git's message above says why. "
+        "Nothing was changed."
+    ) in result.stderr
+    assert _git(["rev-parse", "--verify", "MERGE_HEAD"], cwd=repo).returncode == 0
+    assert _git(["symbolic-ref", "HEAD"], cwd=repo).stdout.strip() == "refs/heads/work"
+
+
+def _stop_tracking_secret(repo: Path, on_target: str) -> None:
+    """Track `.secret` on `work` and `target`, then stop tracking it on `work` and keep the file."""
+    (repo / ".secret").write_text("tracked\n")
+    _git(["add", ".secret"], cwd=repo)
+    _git(["commit", "-m", "chore: track .secret"], cwd=repo)
+    _git(["checkout", "-b", "target"], cwd=repo)
+    (repo / ".secret").write_text(on_target)
+    _git(["commit", "--allow-empty", "--all", "-m", "chore: target"], cwd=repo)
+    _git(["checkout", "work"], cwd=repo)
+    _git(["rm", "--quiet", "--cached", ".secret"], cwd=repo)
+    _ignore(repo, ".secret")
+    (repo / ".secret").write_text(_MINE)
+
+
+def test_a_file_you_stopped_tracking_that_the_switch_does_not_write_is_taken_along(repo):
+    _stop_tracking_secret(repo, on_target="tracked\n")
+
+    result = _run(
+        [_script("check-preconditions.sh")],
+        cwd=repo,
+        input_text=json.dumps({"target_branch": "target"}),
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert _last_stdout_line(result) == "has-changes"
+    assert _git(["branch", "--show-current"], cwd=repo).stdout.strip() == "target"
+    assert (repo / ".secret").read_text() == _MINE
+    assert _git(["status", "--porcelain"], cwd=repo).stdout == "D  .secret\n"
+
+
+def test_a_file_you_stopped_tracking_that_differs_on_the_target_stops_the_switch(repo):
+    _stop_tracking_secret(repo, on_target="of the target\n")
+
+    result = _switch_to_target(repo)
+
+    _assert_stopped_over(result, repo, ".secret")
+    assert (repo / ".secret").read_text() == _MINE
+
+
+def test_a_branch_without_a_commit_yet_looks_at_every_file_of_the_target(repo):
+    _target_with(repo, "local.cfg")
+    _git(["checkout", "--quiet", "--orphan", "fresh"], cwd=repo)
+    _git(["rm", "--quiet", "-r", "--cached", "."], cwd=repo)
+    _ignore(repo, "local.cfg")
+    (repo / "local.cfg").write_text(_MINE)
+
+    result = _run(
+        [_script("check-preconditions.sh")],
+        cwd=repo,
+        input_text=json.dumps({"target_branch": "target"}),
+        check=False,
+    )
+
+    assert result.returncode == 1, result.stdout
+    assert _IN_THE_WAY.format(named="local.cfg, seed.txt") in " ".join(result.stderr.split())
+    assert (repo / "local.cfg").read_text() == _MINE
+
+
+def _switch_and_assert_nothing_changed(repo: Path, target: str) -> str:
+    """Run a first step that has to fail on *target*, assert nothing changed, return its stderr."""
+    (repo / "seed.txt").write_text("seed\nchanged\n")
+    (repo / "staged.txt").write_text("staged\n")
+    _git(["add", "staged.txt"], cwd=repo)
+    before = _git(["status", "--porcelain=v2"], cwd=repo).stdout
+
+    result = _run(
+        [_script("check-preconditions.sh")],
+        cwd=repo,
+        input_text=json.dumps({"target_branch": target}),
+        check=False,
+    )
+
+    assert result.returncode == 1, result.stdout
+    assert _git(["status", "--porcelain=v2"], cwd=repo).stdout == before
+    assert _git(["symbolic-ref", "HEAD"], cwd=repo).stdout.strip() == "refs/heads/work"
+    assert _git(["branch", "--list", target], cwd=repo).stdout == ""
+    return result.stderr
+
+
+def _refused_by_git(target: str) -> str:
+    return (
+        f"ERROR: could not switch to target branch '{target}'; git's message above says why. "
+        "Nothing was changed."
+    )
+
+
+def test_a_remote_branch_that_cannot_be_tracked_leaves_the_checkout_as_it_was(repo, tmp_path):
+    _target_only_on(repo, tmp_path, "origin")
+    # As in a clone of one branch, after a fetch of another branch by its name.
+    _git(["config", "remote.origin.fetch", "+refs/heads/work:refs/remotes/origin/work"], cwd=repo)
+
+    stderr = _switch_and_assert_nothing_changed(repo, "target")
+
+    assert _refused_by_git("target") in stderr
+
+
+def test_a_branch_that_cannot_be_created_leaves_the_checkout_as_it_was(repo, tmp_path):
+    _target_only_on(repo, tmp_path, "origin")
+    _git(["update-ref", "refs/remotes/origin/feature", "refs/remotes/origin/target"], cwd=repo)
+    _git(["branch", "feature/x"], cwd=repo)
+
+    stderr = _switch_and_assert_nothing_changed(repo, "feature")
+
+    assert _refused_by_git("feature") in stderr
+
+
+def test_a_branch_of_a_remote_that_git_refuses_to_switch_to_is_not_left_behind(repo, tmp_path):
+    _target_with(repo, "seed.txt")
+    _git(["remote", "add", "origin", str(tmp_path / "origin.git")], cwd=repo)
+    _git(["update-ref", "refs/remotes/origin/target", "refs/heads/target"], cwd=repo)
+    _git(["branch", "--quiet", "-D", "target"], cwd=repo)
+
+    stderr = _switch_and_assert_nothing_changed(repo, "target")
+
+    assert _refused_by_git("target") in stderr
+
+
+@pytest.mark.parametrize("other", ["origin", "one"])
+def test_the_default_remote_of_the_checkout_comes_first(repo, tmp_path, other):
+    _target_only_on(repo, tmp_path, other, "up")
+    ours = _git(["commit-tree", "-p", "work", "-m", "chore: up", "work^{tree}"], cwd=repo)
+    _git(["update-ref", "refs/remotes/up/target", ours.stdout.strip()], cwd=repo)
+    _git(["config", "checkout.defaultRemote", "up"], cwd=repo)
+
+    result = _switch_to_target(repo)
+
+    assert result.returncode == 0, result.stderr
+    _assert_on_target_tracking(repo, "up", ours.stdout.strip())

@@ -41,14 +41,39 @@ optimize_state_file() {
 resolve_target_ref() {
     local target="$1"
     if git rev-parse --verify --quiet "refs/remotes/origin/${target}" >/dev/null; then
-        printf 'origin/%s\n' "${target}"
+        name_for_git "origin/${target}" "refs/remotes/origin/${target}"
         return 0
     fi
     if git rev-parse --verify --quiet "refs/heads/${target}" >/dev/null; then
-        printf '%s\n' "${target}"
+        name_for_git "${target}" "refs/heads/${target}"
         return 0
     fi
     return 1
+}
+
+# Print the name to give git for the ref <full name>: its short name where git
+# reads that as this ref, and the full name where something else has the short
+# name too. Git reads a tag before a branch of the same name.
+# Args: $1 = short name, $2 = full ref name.
+name_for_git() {
+    local short_name="$1"
+    local full_name="$2"
+    if [[ "$(git rev-parse --symbolic-full-name "${short_name}" 2>/dev/null)" == "${full_name}" ]]; then
+        printf '%s\n' "${short_name}"
+    else
+        printf '%s\n' "${full_name}"
+    fi
+}
+
+# Print the local branch that <name> means: the name itself, or the branch
+# behind git's `heads/<name>`. Prints <name> unchanged when no local branch has
+# it, so that the caller's own check says what is missing.
+# Args: $1 = the name the caller gave.
+local_branch_named() {
+    local given="$1"
+    local named
+    named=$(python3 "$(dirname "${BASH_SOURCE[0]}")/../../../scripts/local_branch.py" "${given}")
+    printf '%s\n' "${named:-${given}}"
 }
 
 # Print the worktree path that currently has <branch> checked out, or nothing

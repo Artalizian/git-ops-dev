@@ -65,6 +65,35 @@ fi
 # Fetch latest remote state.
 git remote update >&2
 
+# The rebase goes onto the target as origin has it. The fetch keeps the
+# reference of a branch that origin no longer has, so origin itself is asked.
+# Exit code 2 says that it has no such branch.
+ASKED_ORIGIN=0
+git ls-remote --exit-code --heads origin "refs/heads/${TARGET_BRANCH}" >/dev/null || ASKED_ORIGIN=$?
+if [ "${ASKED_ORIGIN}" -eq 2 ]; then
+    echo "PRECONDITION FAILED: target branch '${TARGET_BRANCH}' does not exist on origin. Nothing was changed." >&2
+    if git show-ref --verify --quiet "refs/heads/${TARGET_BRANCH}"; then
+        echo "It exists in this repository only. Push it with 'git push origin ${TARGET_BRANCH}', or name a target that origin has, then run rebase again." >&2
+    else
+        echo "Name a target that origin has, then run rebase again." >&2
+    fi
+    exit 1
+elif [ "${ASKED_ORIGIN}" -ne 0 ]; then
+    echo "PRECONDITION FAILED: origin could not be asked for the target branch '${TARGET_BRANCH}'. Nothing was changed. Git's reason is above." >&2
+    exit 1
+fi
+if ! git rev-parse --verify --quiet "refs/remotes/origin/${TARGET_BRANCH}^{commit}" >/dev/null; then
+    echo "PRECONDITION FAILED: target branch '${TARGET_BRANCH}' is on origin, but this clone does not fetch it. Nothing was changed." >&2
+    echo "Add it with 'git remote set-branches --add origin ${TARGET_BRANCH}' and 'git fetch origin', then run rebase again." >&2
+    exit 1
+fi
+
+# From here to the end of this step, no step of another run looks at this
+# repository or claims a checkout in it.
+if ! take_rebase_lock "$(pwd -P)"; then
+    exit 1
+fi
+
 if [ -n "${SOURCE_FROM_INPUT}" ]; then
     SOURCE_BRANCH="${SOURCE_FROM_INPUT}"
 else
@@ -129,11 +158,22 @@ if git show-ref --verify --quiet "refs/heads/${COPY}"; then
         /^worktree / { directory = substr($0, 10) }
         $0 == ref { print directory; exit }
     ')
+    COPY_REBASED_IN=$(being_rebased_in "${COPY}")
     if [ -n "${COPY_OPEN_IN}" ]; then
+        # Git checks a branch out in one place only, so where the source is
+        # open elsewhere the worktree can only let go of the copy.
+        LEAVE_COPY="checkout ${SOURCE_BRANCH}"
+        if [ -n "$(checked_out_in "${SOURCE_BRANCH}")" ]; then
+            LEAVE_COPY="checkout --detach"
+        fi
         echo "PRECONDITION FAILED: branch '${COPY}' already exists and is checked out in '${COPY_OPEN_IN}'. Another rebase run may be at work there. Nothing was changed." >&2
-        echo "If a run is still working there, wait for it to end. Otherwise first switch that worktree back with 'git -C \"${COPY_OPEN_IN}\" checkout ${SOURCE_BRANCH}'." >&2
+        echo "If a run is still working there, wait for it to end. Otherwise first switch that worktree back with 'git -C \"${COPY_OPEN_IN}\" ${LEAVE_COPY}'." >&2
+    elif [ -n "${COPY_REBASED_IN}" ]; then
+        echo "PRECONDITION FAILED: branch '${COPY}' already exists and is in the middle of a rebase in '${COPY_REBASED_IN}'. Another rebase run is probably resolving conflicts there. Nothing was changed." >&2
+        echo "Wait for that run to end. If no run is working there, first end that rebase with 'git -C \"${COPY_REBASED_IN}\" rebase --abort', which discards uncommitted changes to tracked files there, and switch that worktree away from '${COPY}'." >&2
     else
         echo "PRECONDITION FAILED: branch '${COPY}' already exists, from an earlier run or your own. Another rebase run may be at work with it. Nothing was changed." >&2
+        echo "If a run is still working, wait for it to end." >&2
     fi
     echo "If it holds commits you want to keep, rename it with 'git branch -m ${COPY} <new name>'. Otherwise delete it with 'git branch -D ${COPY}'. Then run rebase again." >&2
     exit 1
@@ -151,6 +191,20 @@ fi
 if [ -n "$(git status --porcelain)" ]; then
     echo "PRECONDITION FAILED: working tree '${RUN_DIRECTORY}' is dirty. Commit or stash changes first." >&2
     exit 1
+fi
+
+# Git overwrites an ignored file where a commit that it checks out has a file.
+# The switch below checks out the source branch, and the rebase the target and
+# every commit that it replays. A branch that exists on origin only is as
+# origin has it.
+SOURCE_COMMITS="refs/heads/${SOURCE_BRANCH}"
+if ! git rev-parse --verify --quiet "${SOURCE_COMMITS}" >/dev/null; then
+    SOURCE_COMMITS="refs/remotes/origin/${SOURCE_BRANCH}"
+fi
+if git rev-parse --verify --quiet "${SOURCE_COMMITS}" >/dev/null; then
+    if ! python3 "${SCRIPT_DIR}/files-in-the-way.py" "refs/remotes/origin/${TARGET_BRANCH}" "${SOURCE_COMMITS}"; then
+        exit 1
+    fi
 fi
 
 if [ "$(git branch --show-current)" != "${SOURCE_BRANCH}" ]; then
@@ -182,7 +236,9 @@ fi
     printf 'REBASE_RUN_ID=%q\n' "${RUN_ID}"
     printf 'REBASE_TARGET_BRANCH=%q\n' "${TARGET_BRANCH}"
     printf 'REBASE_TARGET_TIP=%q\n' "$(git rev-parse "origin/${TARGET_BRANCH}^{commit}")"
-} >"${STATE_FILE}"
+} >"${STATE_FILE}.new"
+# A record that is cut off, as on a full disk, must not take the place of one.
+mv "${STATE_FILE}.new" "${STATE_FILE}"
 
 echo "Preconditions satisfied: source='${SOURCE_BRANCH}', target='${TARGET_BRANCH}', commits ahead=${COMMITS_AHEAD}, directory='${RUN_DIRECTORY}'."
 python3 - "${SOURCE_BRANCH}" "${TARGET_BRANCH}" "${RUN_DIRECTORY}" <<'PYTHON'

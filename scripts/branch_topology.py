@@ -200,6 +200,12 @@ def _named_branch(branches: list[dict[str, Any]], branch_id: str) -> dict[str, A
     return by_id.get(branch_id) or by_id.get(branch_id.removeprefix("heads/"))
 
 
+def local_branch_name(source: GitSource, branch_id: str) -> str | None:
+    """Return the name of the local branch that *branch_id* means, or None when none does."""
+    branch = _named_branch(read_branches(source), branch_id)
+    return branch["name"] if branch else None
+
+
 def read_branches(source: GitSource) -> list[dict[str, Any]]:
     """Return one mutable record per local branch."""
     lines = non_empty_lines(

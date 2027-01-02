@@ -42,6 +42,13 @@ def _document(name: str) -> str:
     return path.read_text()
 
 
+def _changelog_section(heading: str) -> str:
+    """Return the CHANGELOG section whose heading starts with *heading*, on one line."""
+    sections = _document("CHANGELOG.md").split("\n## ")[1:]
+    (section,) = [text for text in sections if text.split()[0] == heading]
+    return " ".join(section.split())
+
+
 def test_install_adds_the_release_by_the_address_of_its_declaration():
     install = _section(README, "Install")
     declaration = (
@@ -147,11 +154,11 @@ def test_readme_says_that_rebase_keeps_what_is_not_committed():
     assert f"{while_running} files in that checkout" in section
     assert "merge, rebase, cherry-pick, revert or bisect" in section
     assert "Your branch and your files then stay as they are" in section
-    unreleased = " ".join(_document("CHANGELOG.md").split("\n## ")[1].split())
+    released = " ".join(_changelog_section("0.2.0").split())
     kept = "`rebase` keeps the changes you make in the checkout after the rebase has finished"
-    assert kept in unreleased
+    assert kept in released
     while_running = "While the rebase runs and conflicts are being resolved, do not stage or edit"
-    assert f"{while_running} files there" in unreleased
+    assert f"{while_running} files there" in released
 
 
 def test_readme_says_that_a_rebase_that_did_not_happen_fails_the_run():
@@ -161,10 +168,10 @@ def test_readme_says_that_a_rebase_that_did_not_happen_fails_the_run():
     assert "When the agent gives up on a conflict, your branch stays as it was." in section
     assert "One run works in a checkout at a time." in section
     assert "once the branch is gone the next run starts" in section
-    unreleased = " ".join(_document("CHANGELOG.md").split("\n## ")[1].split())
-    assert "`rebase` ends as failed when the rebase did not happen" in unreleased
-    assert "the run stops with git's own message; it used to start the agent" in unreleased
-    assert "A second run in a checkout where a run is at work stops in its first step" in unreleased
+    released = " ".join(_changelog_section("0.2.0").split())
+    assert "`rebase` ends as failed when the rebase did not happen" in released
+    assert "the run stops with git's own message; it used to start the agent" in released
+    assert "A second run in a checkout where a run is at work stops in its first step" in released
 
 
 def test_the_rebase_agent_is_told_that_giving_up_fails_the_run():
@@ -190,6 +197,43 @@ def test_the_rebase_agent_rebases_without_moving_other_branches():
     assert "`git -c rebase.updateRefs=false rebase origin/<target_branch>`" in context
 
 
+def test_readme_says_that_a_rebase_that_lost_commits_is_not_applied():
+    section = " ".join(_section(README, "Rebasing a branch").split())
+    assert "A commit that is no longer there is accepted only when git can show that" in section
+    assert "the target has a commit with the same patch" in section
+    assert "whether the branch may go on without them is yours to decide" in section
+    assert "A branch that had the target merged into it" in section
+    assert "The check does not read how a conflict was resolved" in section
+    changelog = " ".join(_document("CHANGELOG.md").split())
+    assert "`rebase` does not apply a rebase that lost commits" in changelog
+    assert "it used to push the branch without them" in changelog
+
+
+def test_readme_says_what_stops_a_rebase_before_it_starts():
+    section = " ".join(_section(README, "Rebasing a branch").split())
+    assert "when the target branch is not on `origin`" in section
+    assert "is in the place of a file that the rebase writes" in section
+    assert "Two runs that are started at the same moment take turns" in section
+    changelog = " ".join(_document("CHANGELOG.md").split())
+    assert "`rebase` stops in its first step when the target branch is not on" in changelog
+    assert "an ignored file is in the place of a file that the rebase writes" in changelog
+    assert "started at the same moment no longer stop each other" in changelog
+
+
+def test_the_rebase_agent_is_told_when_a_commit_may_be_skipped():
+    context = " ".join(_document("nodes/rebase/context.md").split())
+    assert "only when the target already holds all of its change" in context
+    assert "name every commit you skipped in your report" in context
+    assert "Never merge the target into the branch" in context
+
+
+def test_the_rebase_agent_is_told_how_to_finish_a_resolved_commit():
+    context = " ".join(_document("nodes/rebase/context.md").split())
+    assert "finish a resolved commit with `git rebase --continue` only" in context
+    assert "Never use `git commit` or `git commit --amend` there" in context
+    assert "`git -c core.commentChar=';' rebase --continue`" in context
+
+
 def test_readme_says_what_land_update_and_optimize_leave_alone():
     landing = " ".join(_section(README, "Landing and updating a branch").split())
     assert (
@@ -205,11 +249,11 @@ def test_readme_says_what_land_update_and_optimize_leave_alone():
     assert "For a branch that is only on `origin`, `optimize` stops in its first step" in rewriting
     assert "A branch of your own with that name is never deleted" in rewriting
     assert "`git worktree move`" in rewriting
-    unreleased = " ".join(_document("CHANGELOG.md").split("\n## ")[1].split())
-    assert "`land` and `update` stop when a merge" in unreleased
-    assert "`optimize` no longer deletes a branch of your own" in unreleased
-    assert "it leaves the merge or rebase in place and says how to end it" in unreleased
-    assert "is still discarded" not in unreleased
+    released = " ".join(_changelog_section("0.2.0").split())
+    assert "`land` and `update` stop when a merge" in released
+    assert "`optimize` no longer deletes a branch of your own" in released
+    assert "it leaves the merge or rebase in place and says how to end it" in released
+    assert "is still discarded" not in released
 
 
 def test_readme_says_when_the_checkout_is_not_put_back_and_what_is_in_the_way():
@@ -222,7 +266,48 @@ def test_readme_says_when_the_checkout_is_not_put_back_and_what_is_in_the_way():
     assert "an ignored file that you create in such a place after that" in landing
     assert "A tag with the same name as a branch changes nothing: the branch is used" in landing
     assert "merge commit then names that branch in full, as `refs/heads/<name>`" in landing
-    unreleased = " ".join(_document("CHANGELOG.md").split("\n## ")[1].split())
-    assert "`land` and `update` say where they left the checkout" in unreleased
-    assert "is in the place of a file that the run writes" in unreleased
-    assert "`land`, `update` and `clean-up` use the branch when a tag has the same name" in unreleased
+    released = " ".join(_changelog_section("0.2.0").split())
+    assert "`land` and `update` say where they left the checkout" in released
+    assert "is in the place of a file that the run writes" in released
+    assert "`land`, `update` and `clean-up` use the branch when a tag has the same name" in released
+
+
+def _unreleased() -> str:
+    return _changelog_section("Unreleased")
+
+
+def test_the_changelog_names_the_file_in_a_submodule_inside_a_submodule():
+    assert "a file that only a submodule inside a submodule holds" in _unreleased()
+
+
+def test_readme_says_what_commit_does_before_it_switches_to_another_branch():
+    committing = " ".join(_section(README, "Committing").split())
+    assert "first switches the checkout to that branch and takes your changes along" in committing
+    assert "has to be a branch that exists locally or on a remote" in committing
+    assert "the remote that `checkout.defaultRemote` names, then `origin`" in committing
+    assert "for a tag or a commit the run stops" in committing
+    assert "also stops during a merge or cherry-pick" in committing
+    assert "`commit` for another branch also stops during a merge or cherry-pick" in _unreleased()
+    assert "the commits are made on the branch, and the branch is pushed" in committing
+    assert "is in the place of a file of that branch" in committing
+    assert "deletes what only the folder of a submodule holds" in committing
+    assert "`commit` stops before it switches to the branch of the run" in _unreleased()
+    assert "`commit` makes the commits on the branch, and pushes it" in _unreleased()
+
+
+def test_readme_says_when_integrate_stops_over_a_file_and_what_a_tag_changes():
+    integrating = " ".join(_section(README, "Integrating several branches").split())
+    assert "The run stops in its first step, with nothing merged" in integrating
+    assert "in the place of a file that merging one of the branches would write" in integrating
+    assert "The fast-forward looks again right before it writes" in integrating
+    assert "what only the folder of a submodule holds is never deleted" in integrating
+    assert "A run with `check_only` writes nothing and is not stopped" in integrating
+    assert "A tag with the same name as a branch changes nothing: the branch is merged" in integrating
+    assert "`integrate` stops in its first step when a file that git does not track" in _unreleased()
+    assert "`integrate` merges the branch when a tag has the same name" in _unreleased()
+
+
+def test_readme_says_that_optimize_rewrites_the_branch_and_not_a_tag():
+    rewriting = " ".join(_section(README, "Rewriting a branch's history").split())
+    assert "A tag with the same name as the branch or as its target changes nothing" in rewriting
+    assert "`optimize` rewrites the branch when a tag has the same name" in _unreleased()

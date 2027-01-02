@@ -86,9 +86,10 @@ TARGET_BRANCH="${TARGET_BRANCH:-${TARGET_REF}}"
 MODE="${MODE:-default}"
 PRE_COMMITS_AHEAD="${PRE_COMMITS_AHEAD:-?}"
 
-SOURCE_SHORT=$(git rev-parse --short "${SOURCE_BRANCH}")
-POST_TREE=$(git rev-parse "${SOURCE_BRANCH}^{tree}")
-POST_COMMITS_AHEAD=$(git rev-list --count "${TARGET_REF}..${SOURCE_BRANCH}")
+# The branch by its full name: a tag can have the same short name.
+SOURCE_SHORT=$(git rev-parse --short "refs/heads/${SOURCE_BRANCH}")
+POST_TREE=$(git rev-parse "refs/heads/${SOURCE_BRANCH}^{tree}")
+POST_COMMITS_AHEAD=$(git rev-list --count "${TARGET_REF}..refs/heads/${SOURCE_BRANCH}")
 
 # Tree-integrity line: the non-bypassable verify-tree-integrity gate already
 # guaranteed the optimized tree is byte-identical to the pre-optimization tree.
@@ -113,7 +114,7 @@ fi
     printf '  Source now at : %s\n' "${SOURCE_SHORT}"
     printf '\n'
     printf '  New history (%s..%s):\n' "${TARGET_REF}" "${SOURCE_BRANCH}"
-    git log --format='    %h  %s' "${TARGET_REF}..${SOURCE_BRANCH}"
+    git log --format='    %h  %s' "${TARGET_REF}..refs/heads/${SOURCE_BRANCH}"
     printf '\n'
     printf '  Working tree  : untouched; only the branch moved\n'
     if [[ "${STRATEGY:-worktree-isolated}" == "lightweight" ]]; then

@@ -56,6 +56,8 @@ def test_rebase_bundle_deploys_with_every_required_file(
         "scripts/attempt-rebase.sh",
         "scripts/apply-to-working.sh",
         "scripts/push-to-remote.sh",
+        "scripts/files-in-the-way.py",
+        "scripts/left-out-commits.py",
     ):
         assert (bundle / relative).exists(), relative
     contract = json.loads((bundle / "contract.json").read_text())

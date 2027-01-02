@@ -65,6 +65,17 @@ if [ -n "$(git status --porcelain)" ]; then
     exit 1
 fi
 
+# An ignored file does not show in the status above, and git overwrites it
+# where the target or a commit that is replayed has a file. The first step
+# looked; this looks again for a file that was made since. A target that is
+# gone by now is left to git, which says so below.
+TARGET_COMMITS="refs/remotes/origin/${TARGET_BRANCH}"
+if git rev-parse --verify --quiet "${TARGET_COMMITS}^{commit}" >/dev/null \
+    && ! python3 "${SCRIPT_DIR}/files-in-the-way.py" "${TARGET_COMMITS}" "${REBASE_SOURCE_TIP}"; then
+    print_way_back
+    exit 1
+fi
+
 # Run the rebase non-interactively. GIT_EDITOR=true prevents any editor prompt.
 # With rebase.updateRefs in the user's config, git would move the source branch
 # and other branches along; only the apply step may move the source branch.
@@ -72,6 +83,9 @@ fi
 REBASE_OUTPUT=$(GIT_EDITOR=true git -c rebase.updateRefs=false -c rerere.autoUpdate=false rebase "origin/${TARGET_BRANCH}" 2>&1)
 REBASE_EXIT_CODE=$?
 if [ "${REBASE_EXIT_CODE}" -eq 0 ]; then
+    # What git rebased by itself needs no second look at the apply step: a
+    # commit that is not on the copy was left out by git, not by an agent.
+    printf 'REBASE_CLEAN_TIP=%q\n' "$(git rev-parse HEAD)" >>"${STATE_FILE}"
     echo '{"status": "clean"}'
     exit 0
 fi

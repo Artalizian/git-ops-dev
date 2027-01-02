@@ -1,5 +1,40 @@
 # Changelog
 
+## Unreleased
+
+- `rebase` does not apply a rebase that lost commits. When conflicts were resolved and a commit
+  of your branch is no longer there, the run goes on only if git can show that nothing of it is
+  lost, and names the commit. Otherwise it ends as failed, lists the commits and
+  gives the commands that apply the rebase by hand; it used to push the branch without them. A
+  branch that had the target merged into it is not applied either
+- `rebase` stops in its first step when the target branch is not on `origin`; it used to fail with
+  git's own message after it had switched the checkout. It stops before it changes anything when
+  an ignored file is in the place of a file that the rebase writes; git used to overwrite it
+- Two `rebase` runs that are started at the same moment no longer stop each other: one goes on.
+  The message for a `<branch>-rebase` branch that is in the middle of a rebase says to wait for
+  the run that works there
+- `rebase` no longer pushes when you answer "no" at its push approval: the run ends as failed,
+  with the branch rebased in your repository only
+- `land` and `update` also stop for a file that only a submodule inside a submodule holds, when a
+  file takes the place of the outer submodule; it used to be deleted
+- `commit` stops before it switches to the branch of the run when a file that git does not track,
+  for example an ignored one, is in the place of a file of that branch. Git used to overwrite or
+  delete it, and to delete what only the folder of a submodule held
+- `commit` makes the commits on the branch, and pushes it, when a tag has the same name. For a name
+  that is a tag or a commit it stops; it used to make the commits on no branch and say that you
+  were on none
+- `commit` for another branch also stops during a merge or cherry-pick; it used to switch, drop
+  the merge in progress and commit the merged files as an ordinary commit
+- `integrate` stops in its first step when a file that git does not track is in the place of a file
+  that merging one of the branches would write in the checkout of the target; it used to fail at
+  the end, after every merge and test. It no longer deletes what only the folder of a submodule
+  holds when a file takes the place of the submodule
+- `integrate` merges the branch when a tag has the same name; it used to merge the commit of the tag
+  under the name of the branch
+- `optimize` rewrites the branch when a tag has the same name as the branch or as its target. It
+  used to stop and say that the branch has no commits or had moved, or to rewrite commits of the
+  target along with those of the branch
+
 ## 0.2.0 - 2027-01-02
 
 - `integrate` uses one name, "text conflicts", for what its first report shows: in the list of trial

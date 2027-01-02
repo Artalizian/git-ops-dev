@@ -384,6 +384,21 @@ class _GivingUpFixture(_ConflictResolvingFixture):
         _git(["rebase", "--abort"], cwd=self._workspace_root, env=self._env)
 
 
+class _SkippingFixture(_ConflictResolvingFixture):
+    """Starts the rebase and skips every commit that stops it, which empties the branch."""
+
+    def _resolve_conflicts(self) -> None:
+        subprocess.run(
+            ["git", "rebase", f"origin/{self._target_branch}"],
+            cwd=self._workspace_root,
+            env=self._env,
+            capture_output=True,
+            check=False,
+        )
+        while (self._workspace_root / ".git" / "rebase-merge").exists():
+            _git(["rebase", "--skip"], cwd=self._workspace_root, env=self._env)
+
+
 class TestGitRebaseEngineRuntimeE2E:
     """The shipped rebase pipeline runs to completion under the engine."""
 
@@ -580,6 +595,80 @@ class TestGitRebaseEngineRuntimeE2E:
         assert _git(["rev-parse", feature], cwd=workspace, env=env).stdout == local_tip
         remote = workspace / "remote.git"
         assert _git(["rev-parse", feature], cwd=remote, env=env).stdout == remote_tip
+
+    def test_a_rebase_that_skipped_the_commits_fails_the_run_and_pushes_nothing(self, e2e_harness):
+        """A run whose agent skipped the commits of the branch ends as failed; the branch stays,
+        here and on the remote."""
+        workspace = e2e_harness.workspace_root
+        feature, env = _seed_conflicting_git_repo(workspace)
+        local_tip = _git(["rev-parse", feature], cwd=workspace, env=env).stdout
+        remote_tip = _git(["rev-parse", f"origin/{feature}"], cwd=workspace, env=env).stdout
+        pipeline_path = _install_rebase(e2e_harness)
+
+        with pytest.raises(NodeExecutionError, match="left out these of its commits") as failure:
+            e2e_harness.run(
+                "rebase",
+                pipeline_path,
+                scripted_fixture=_SkippingFixture(
+                    workspace_root=workspace,
+                    env=env,
+                    target_branch="master",
+                    agent_router_routes={
+                        "route_rebase_result": "conflicts",
+                        "route_push_approval": "auto",
+                    },
+                    agent_outputs={"agent_rebase": json.dumps({"rebase_result": "conflicts"})},
+                ),
+                initial_inputs={"source_branch": feature, "target_branch": ""},
+            )
+
+        assert "feat: change readme on feature" in str(failure.value)
+        assert "Nothing was applied and nothing is pushed." in str(failure.value)
+        assert _git(["rev-parse", feature], cwd=workspace, env=env).stdout == local_tip
+        remote = workspace / "remote.git"
+        assert _git(["rev-parse", feature], cwd=remote, env=env).stdout == remote_tip
+
+    @pytest.mark.parametrize("answer", ["no", "yes"])
+    def test_the_push_approval_decides_whether_the_branch_is_pushed(self, e2e_harness, answer):
+        """The rebased branch reaches the remote only when the answer is yes; any other answer ends
+        the run as failed, with the branch rebased here and unchanged there."""
+        workspace = e2e_harness.workspace_root
+        feature, env = _seed_git_repo(workspace)
+        _git(["checkout", "master"], cwd=workspace, env=env)
+        (workspace / "advance.txt").write_text("advance")
+        _git(["add", "advance.txt"], cwd=workspace, env=env)
+        _git(["commit", "-m", "chore: advance master"], cwd=workspace, env=env)
+        _git(["push", "origin", "master"], cwd=workspace, env=env)
+        _git(["checkout", feature], cwd=workspace, env=env)
+        remote = workspace / "remote.git"
+        remote_tip = _git(["rev-parse", feature], cwd=remote, env=env).stdout
+        pipeline_path = _install_rebase(e2e_harness)
+        (workspace / ".artalized" / "config.json").write_text('{"push_approval_required": true}')
+
+        def run():
+            return e2e_harness.run(
+                "rebase",
+                pipeline_path,
+                scripted_fixture=ScriptedFixture(
+                    agent_router_routes={
+                        "route_rebase_result": "clean",
+                        "route_push_approval": "approval-needed",
+                    },
+                ),
+                hitl_answers=[answer],
+                initial_inputs={"source_branch": feature, "target_branch": ""},
+            )
+
+        if answer == "yes":
+            run().assert_complete()
+        else:
+            with pytest.raises(NodeExecutionError, match="Push not approved, so nothing was pushed"):
+                run()
+
+        local_tip = _git(["rev-parse", feature], cwd=workspace, env=env).stdout
+        assert local_tip != remote_tip
+        pushed_tip = _git(["rev-parse", feature], cwd=remote, env=env).stdout
+        assert pushed_tip == (local_tip if answer == "yes" else remote_tip)
 
     def test_branch_open_in_a_worktree_is_rebased_there(self, e2e_harness):
         """The rebase runs in the worktree that holds the branch, not in the main checkout."""

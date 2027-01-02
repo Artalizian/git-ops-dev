@@ -2447,6 +2447,86 @@ def test_an_own_file_in_a_submodule_that_a_file_replaces_is_in_the_way(
     assert (folder / "own.txt").read_text() == MINE
 
 
+def add_submodule_with_inner(repository: Path, tmp_path: Path) -> Path:
+    """Commit a submodule that has a submodule `inner` itself, and return the folder of the inner one."""
+    source, inner_source = tmp_path / "source", tmp_path / "inner-source"
+    for directory in (source, inner_source):
+        fixture_repository.git(repository, "init", "--quiet", str(directory))
+    commit_in(inner_source, "inside.txt")
+    fixture_repository.git(
+        source, "-c", "protocol.file.allow=always",
+        "submodule", "--quiet", "add", str(inner_source), "inner",
+    )
+    fixture_repository.git(
+        source, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "--quiet", "--message", "Add inner",
+    )
+    folder = add_submodule(repository, source)
+    fixture_repository.git(
+        repository, "-c", "protocol.file.allow=always",
+        "submodule", "--quiet", "update", "--init", "--recursive",
+    )
+    return folder / "inner"
+
+
+@pytest.mark.parametrize("direction", ["integrate", "update"])
+@pytest.mark.parametrize("ignored", [False, True], ids=["untracked", "ignored"])
+@pytest.mark.parametrize("taken", [SUBMODULE, "libs"])
+def test_an_own_file_in_a_submodule_of_a_submodule_that_a_file_replaces_is_in_the_way(
+    repository: Path, tmp_path: Path, direction: str, ignored: bool, taken: str
+) -> None:
+    set_task_strategy(repository, "rebase")
+    track_on(repository, CLEAN_TASK if direction == "integrate" else MILESTONE, taken)
+    inner = add_submodule_with_inner(repository, tmp_path)
+    if ignored:
+        exclude = git_output(inner, "rev-parse", "--git-path", "info/exclude")
+        (inner / exclude).parent.mkdir(parents=True, exist_ok=True)
+        with (inner / exclude).open("a", encoding="utf-8") as handle:
+            handle.write("own.txt\n")
+    (inner / "own.txt").write_text(MINE)
+
+    refused_and_kept(repository, direction, f"{SUBMODULE}/inner/own.txt")
+
+    assert (inner / "own.txt").read_text() == MINE
+
+
+def test_a_repository_that_only_the_folder_of_an_inner_submodule_holds_is_in_the_way(
+    repository: Path, tmp_path: Path
+) -> None:
+    set_task_strategy(repository, "rebase")
+    track_on(repository, CLEAN_TASK, SUBMODULE)
+    folder = add_submodule(repository, tmp_path / "source")
+    own = folder / "own"
+    own.mkdir()
+    fixture_repository.git(own, "init", "--quiet")
+    commit_in(own, "inside.txt")
+    fixture_repository.git(folder, "add", "own")
+    fixture_repository.git(
+        folder, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "--quiet", "--message", "Add own",
+    )
+    fixture_repository.git(repository, "add", SUBMODULE)
+    fixture_repository.git(repository, "commit", "--quiet", "--message", "Move the submodule on")
+
+    refused_and_kept(repository, "integrate", f"{SUBMODULE}/own/")
+
+    assert (own / ".git").is_dir()
+
+
+def test_clean_submodules_inside_a_submodule_that_a_file_replaces_still_land(
+    repository: Path, tmp_path: Path
+) -> None:
+    set_task_strategy(repository, "rebase")
+    track_on(repository, CLEAN_TASK, SUBMODULE)
+    add_submodule_with_inner(repository, tmp_path)
+    precheck(repository, CLEAN_TASK, "integrate")
+
+    completed = integrate(repository, CLEAN_TASK, "integrate")
+
+    assert completed.returncode == 0, completed.stderr
+    assert git_output(repository, "show", f"{MILESTONE}:{SUBMODULE}") == "tracked"
+
+
 @pytest.mark.parametrize("direction", ["integrate", "update"])
 def test_a_repository_that_only_a_submodule_folder_holds_is_in_the_way(
     repository: Path, direction: str

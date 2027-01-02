@@ -18,6 +18,7 @@
 # looks at the checkout again before it acts, with what is defined here:
 #   - the file in which the first step records what the run started from
 #   - the id of the run, by which a step knows that record as its own
+#   - the lock under which a step claims a checkout for its run
 #   - detection of a git operation in progress in a working tree
 #   - the name of what a working tree has checked out, for messages
 #
@@ -81,12 +82,102 @@ record_is_of_this_run() {
         echo "Run rebase again; its first step says what to clear, if anything." >&2
         return 1
     fi
-    if [[ "${REBASE_RUN_ID}" == "${run_id}" ]]; then
+    if [[ "${REBASE_RUN_ID}" != "${run_id}" ]]; then
+        echo "ERROR: another rebase run, of '${REBASE_SOURCE_BRANCH:-}', started in '${directory}' after this run, so this run stopped and changed nothing more." >&2
+        echo "Wait for that run to end, then run rebase again." >&2
+        return 1
+    fi
+    # The first step writes all of these; a record that lacks one was cut off.
+    local name
+    for name in REBASE_SOURCE_BRANCH REBASE_SOURCE_TIP REBASE_TEMP_BRANCH REBASE_TARGET_BRANCH REBASE_TARGET_TIP; do
+        if [[ -z "${!name:-}" ]]; then
+            echo "ERROR: the record of the run in '${directory}' is incomplete: it has no ${name}. This step stopped and changed nothing more." >&2
+            echo "Run rebase again; its first step says what to clear, if anything." >&2
+            return 1
+        fi
+    done
+    return 0
+}
+
+# How long a step waits, in seconds, for a step of another run that holds the
+# lock. Such a step holds it for as long as a `git checkout` takes.
+: "${REBASE_LOCK_WAIT_SECONDS:=10}"
+
+# Take the lock of the repository that <directory> belongs to, and hold it
+# until this step ends. The first step looks whether another run has a
+# checkout or a copy and then claims both for its own run, and the second step
+# makes the copy. Two runs that start together would each find nothing of the
+# other, and both would go on. Under the lock, one of them sees what the other
+# did. The kernel frees the lock when the step ends, however it ends.
+#
+# Args: $1 = working tree path.
+take_rebase_lock() {
+    local directory="$1"
+    local lock_file
+    lock_file="$(cd "${directory}" && cd "$(git rev-parse --git-common-dir)" && pwd -P)/artalized-rebase.lock" || return 1
+    local taken=0
+    # A failed `exec` ends the script before any message of ours, so the file is
+    # opened in a subshell first.
+    if (exec 9>>"${lock_file}"); then
+        exec 9>>"${lock_file}"
+        python3 -c '
+import fcntl, sys, time
+deadline = time.monotonic() + float(sys.argv[1])
+while True:
+    try:
+        fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except BlockingIOError:
+        if time.monotonic() >= deadline:
+            sys.exit(75)
+        time.sleep(0.05)
+' "${REBASE_LOCK_WAIT_SECONDS}" || taken=$?
+    else
+        taken=1
+    fi
+    if [[ "${taken}" -eq 0 ]]; then
+        # A program that git starts and leaves running would keep the lock, so
+        # give it back by name and do not count on the step's end alone.
+        trap "python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_UN)' 2>/dev/null" EXIT
         return 0
     fi
-    echo "ERROR: another rebase run, of '${REBASE_SOURCE_BRANCH:-}', started in '${directory}' after this run, so this run stopped and changed nothing more." >&2
-    echo "Wait for that run to end, then run rebase again." >&2
+    exec 9>&-
+    if [[ "${taken}" -eq 75 ]]; then
+        echo "ERROR: another rebase run is starting in this repository right now, and did not finish that within ${REBASE_LOCK_WAIT_SECONDS} seconds. This step changed nothing. Run rebase again." >&2
+    else
+        echo "ERROR: the lock '${lock_file}' could not be taken, so this step cannot tell whether another rebase run is starting. It changed nothing." >&2
+    fi
     return 1
+}
+
+# Print the working tree that has <branch> checked out, or nothing.
+#
+# Args: $1 = branch name.
+checked_out_in() {
+    local branch="$1"
+    git worktree list --porcelain | awk -v ref="branch refs/heads/${branch}" '
+        /^worktree / { directory = substr($0, 10) }
+        $0 == ref { print directory; exit }
+    '
+}
+
+# Print the working tree in which a rebase of <branch> is in progress, or
+# nothing. Git lists such a working tree as detached, so `checked_out_in` does
+# not find it.
+#
+# Args: $1 = branch name.
+being_rebased_in() {
+    local branch="$1"
+    local directory git_dir head_name
+    while IFS= read -r directory; do
+        git_dir=$(git -C "${directory}" rev-parse --absolute-git-dir 2>/dev/null) || continue
+        for head_name in "${git_dir}/rebase-merge/head-name" "${git_dir}/rebase-apply/head-name"; do
+            if [[ -f "${head_name}" && "$(<"${head_name}")" == "refs/heads/${branch}" ]]; then
+                printf '%s\n' "${directory}"
+                return 0
+            fi
+        done
+    done < <(git worktree list --porcelain | sed -n 's/^worktree //p')
 }
 
 # Print the name of the git operation that is in progress in the working tree

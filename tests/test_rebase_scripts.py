@@ -14,11 +14,14 @@
 """Tests of the rebase node scripts: which checkout the rebase runs in, what is refused, and that a
 run keeps what the caller has not committed."""
 
+import fcntl
 import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
@@ -65,7 +68,7 @@ def workspace(tmp_path: Path) -> Path:
 
 
 def _check(
-    workspace: Path, source: str, run: str = "run-1"
+    workspace: Path, source: str, run: str = "run-1", target: str = "master"
 ) -> tuple[subprocess.CompletedProcess, dict]:
     """Run the first step as the run `run`; an empty `run` is an engine that gives no run id."""
     output_file = workspace.parent / "outputs.json"
@@ -78,7 +81,7 @@ def _check(
     result = subprocess.run(
         [str(_CHECK)],
         cwd=workspace,
-        input=json.dumps({"source_branch": source, "target_branch": "master"}),
+        input=json.dumps({"source_branch": source, "target_branch": target}),
         env=environment,
         capture_output=True,
         text=True,
@@ -949,10 +952,14 @@ def test_a_target_that_was_rewritten_during_the_run_is_named_as_the_possible_rea
 
 
 def _everything(workspace: Path) -> str:
-    """Every ref, what is checked out and the record of the run."""
+    """Every ref, what is checked out and the record of the run.
+
+    Newer git records the default branch of `origin` as `origin/HEAD` on a fetch,
+    so that ref is left out.
+    """
     return "\n".join(
         [
-            _git("for-each-ref", cwd=workspace),
+            _git("for-each-ref", "--exclude=refs/remotes/*/HEAD", cwd=workspace),
             _git("status", "--porcelain", "--branch", cwd=workspace),
             (workspace / ".git" / _STATE).read_text(),
         ]
@@ -1008,7 +1015,7 @@ def test_a_second_run_of_a_branch_open_in_a_worktree_stops_in_its_first_step(wor
     _advance_master(workspace)
     assert _check(workspace, "feature", run="run-1")[0].returncode == 0
     assert _step("create-temp-branch.sh", worktree).returncode == 0
-    refs = _git("for-each-ref", cwd=workspace)
+    refs = _git("for-each-ref", "--exclude=refs/remotes/*/HEAD", cwd=workspace)
 
     # The first run's worktree has the copy checked out, so `feature` is open nowhere.
     result, outputs = _check(workspace, "feature", run="run-2")
@@ -1025,7 +1032,7 @@ def test_a_second_run_of_a_branch_open_in_a_worktree_stops_in_its_first_step(wor
     assert "rename it with 'git branch -m feature-rebase <new name>'" in result.stderr
     assert "Otherwise delete it with 'git branch -D feature-rebase'." in result.stderr
     assert _git("branch", "--show-current", cwd=workspace) == "master"
-    assert _git("for-each-ref", cwd=workspace) == refs
+    assert _git("for-each-ref", "--exclude=refs/remotes/*/HEAD", cwd=workspace) == refs
     assert not (workspace / ".git" / _STATE).exists()
 
     for script in ("attempt-rebase.sh", "apply-to-working.sh"):
@@ -1176,3 +1183,734 @@ def test_without_a_run_id_the_first_step_stops_before_anything_changes(workspace
     assert not outputs
     assert _git("branch", "--show-current", cwd=workspace) == "master"
     assert not (workspace / ".git" / _STATE).exists()
+
+
+# --- A rebase that lost commits is not applied ---------------------------------------------------
+#
+# The agent that resolves conflicts can end the rebase with commits of the branch gone. The apply
+# step compares the commits; these tests do by hand what such an agent does.
+
+_BY_HAND = [
+    ["git", "branch", "-f", "feature", "feature-rebase"],
+    ["git", "checkout", "feature"],
+    ["git", "branch", "-d", "feature-rebase"],
+    ["git", "push", "--force-with-lease", "origin", "feature"],
+]
+
+
+def _commit(directory: Path, name: str, content: str, message: str) -> None:
+    (directory / name).write_text(content)
+    _git("add", ".", cwd=directory)
+    _git("commit", "--quiet", "-m", message, cwd=directory)
+
+
+def _run_to_the_agent(workspace: Path) -> None:
+    """Run the steps up to the one that hands a conflict to the agent."""
+    _run_to_the_rebase(workspace)
+    assert json.loads(_step("attempt-rebase.sh", workspace).stdout) == {"status": "conflicts"}
+
+
+def _rebase_as_the_agent(workspace: Path, resolved: dict[str, str]) -> None:
+    """Rebase the copy onto `origin/master`. At every stop, write the content that `resolved`
+    has for each file with a conflict and continue; skip the commit when it has none for one."""
+    editor = {**os.environ, "GIT_EDITOR": "true"}
+    _begin_rebase_onto_master(workspace)
+    while (workspace / ".git" / "rebase-merge").exists():
+        unmerged = _git("diff", "--name-only", "--diff-filter=U", cwd=workspace).split()
+        command = ["rebase", "--skip"]
+        if unmerged and set(unmerged) <= set(resolved):
+            for name in unmerged:
+                (workspace / name).write_text(resolved[name])
+            _git("add", *unmerged, cwd=workspace)
+            command = ["rebase", "--continue"]
+        subprocess.run(
+            ["git", *command], cwd=workspace, env=editor, capture_output=True, check=False
+        )
+
+
+def _lose_the_commits(workspace: Path, how: str) -> None:
+    if how == "every commit skipped":
+        _rebase_as_the_agent(workspace, {})
+    else:
+        _git("reset", "--quiet", "--hard", "origin/master", cwd=workspace)
+
+
+@pytest.mark.parametrize("how", ["every commit skipped", "the copy reset to the target"])
+def test_a_rebase_that_lost_commits_is_not_applied(workspace, how):
+    _conflict_with_master(workspace)
+    _run_to_the_agent(workspace)
+    feature = _git("rev-parse", "feature", cwd=workspace)
+    _lose_the_commits(workspace, how)
+    assert _git("rev-parse", "HEAD", cwd=workspace) == _git(
+        "rev-parse", "origin/master", cwd=workspace
+    )
+
+    result = _step("apply-to-working.sh", workspace)
+
+    assert result.returncode == 1
+    assert result.stdout == ""
+    lost = (
+        "the rebase of 'feature' left out these of its commits, and git cannot show that "
+        "'origin/master' already holds their changes. Nothing was applied and nothing is pushed."
+    )
+    assert lost in result.stderr
+    assert f"\n  {feature[:7]} feat: feature\n" in result.stderr
+    assert "Whether the branch may go on without these commits is yours to decide." in result.stderr
+    assert "A commit is also listed when its author, date or subject was changed." in result.stderr
+    assert _printed_commands(result.stderr) == _BY_HAND
+    assert "Commits you made on 'feature-rebase' are deleted with it" in result.stderr
+    assert "'git checkout feature' and 'git branch -D feature-rebase'" in result.stderr
+    assert _git("rev-parse", "feature", cwd=workspace) == feature
+    assert _git("branch", "--show-current", cwd=workspace) == "feature-rebase"
+    assert (workspace / ".git" / _STATE).exists()
+
+
+def test_the_printed_commands_apply_a_rebase_that_left_commits_out(workspace):
+    _conflict_with_master(workspace)
+    _run_to_the_agent(workspace)
+    _lose_the_commits(workspace, "every commit skipped")
+    result = _step("apply-to-working.sh", workspace)
+    assert result.returncode == 1
+
+    for command in _printed_commands(result.stderr):
+        subprocess.run(command, cwd=workspace, capture_output=True, check=True)
+
+    target = _git("rev-parse", "origin/master", cwd=workspace)
+    assert _git("rev-parse", "feature", "origin/feature", cwd=workspace).split() == [target] * 2
+    assert _git("branch", "--show-current", cwd=workspace) == "feature"
+    assert _git("branch", "--list", "feature-rebase", cwd=workspace) == ""
+
+
+def test_a_copy_that_had_the_target_merged_into_it_is_not_applied(workspace):
+    _conflict_with_master(workspace)
+    _run_to_the_agent(workspace)
+    feature = _git("rev-parse", "feature", cwd=workspace)
+    _git("merge", "--quiet", "-s", "ours", "-m", "merge", "origin/master", cwd=workspace)
+
+    result = _step("apply-to-working.sh", workspace)
+
+    assert result.returncode == 1
+    assert result.stdout == ""
+    merged = (
+        "'feature' was not rebased: 'feature-rebase' contains 'origin/master', but these of its "
+        "commits are not on top of it."
+    )
+    assert merged in result.stderr
+    assert f"\n  {feature[:7]} feat: feature\n" in result.stderr
+    assert "Nothing was applied and nothing is pushed." in result.stderr
+    assert "'git checkout feature' and 'git branch -D feature-rebase'" in result.stderr
+    assert _git("rev-parse", "feature", cwd=workspace) == feature
+    assert _git("branch", "--show-current", cwd=workspace) == "feature-rebase"
+
+
+def _put_into_the_target(workspace: Path, how: str) -> list[str]:
+    """Give `feature` two more commits and put its first two into `master`, as `how` says.
+    The last commit conflicts with `master`. Return what the apply step shows for the two."""
+    _git("checkout", "--quiet", "feature", cwd=workspace)
+    _commit(workspace, "feature.txt", "feature, changed", "feat: change feature")
+    _commit(workspace, "base.txt", "feature's base", "feat: change base")
+    shown = _git("log", "--reverse", "--format=%h %s", "master..feature~1", cwd=workspace)
+    _git("checkout", "--quiet", "master", cwd=workspace)
+    _commit(workspace, "base.txt", "master's base", "chore: change base")
+    if how == "with the same patches":
+        _git("cherry-pick", "feature~2", "feature~1", cwd=workspace)
+    else:
+        _git("merge", "--quiet", "--squash", "feature~1", cwd=workspace)
+        _git("commit", "--quiet", "-m", "feat: feature, squashed", cwd=workspace)
+    _git("push", "--quiet", "origin", "master", cwd=workspace)
+    return shown.splitlines()
+
+
+_NOTHING_MISSING = (
+    "These commits of 'feature' are not on the rebased branch as commits of their own. Git shows "
+    "that none of their changes is missing:\n"
+)
+
+
+@pytest.mark.parametrize("how", ["with the same patches", "squashed into one commit"])
+def test_a_commit_that_the_target_already_holds_may_be_left_out(workspace, how):
+    left_out = _put_into_the_target(workspace, how)
+    _run_to_the_agent(workspace)
+    _rebase_as_the_agent(workspace, {"base.txt": "both bases"})
+    rebased = _git("log", "--format=%s", "origin/master..HEAD", cwd=workspace)
+    assert rebased == "feat: change base"
+
+    result = _step("apply-to-working.sh", workspace)
+
+    assert result.returncode == 0, result.stderr
+    assert "Applied rebased state to 'feature'" in result.stdout
+    said = _NOTHING_MISSING + "".join(f"  {commit}\n" for commit in left_out)
+    assert said in result.stderr
+    assert (workspace / "base.txt").read_text() == "both bases"
+    assert (workspace / "feature.txt").read_text() == "feature, changed"
+
+
+def test_a_clean_commit_squashed_into_another_is_named_without_a_word_on_the_target(workspace):
+    _git("checkout", "--quiet", "feature", cwd=workspace)
+    _commit(workspace, "second.txt", "second", "feat: second")
+    squashed = _git("log", "-1", "--format=%h %s", cwd=workspace)
+    _commit(workspace, "base.txt", "feature's base", "feat: change base")
+    _git("checkout", "--quiet", "master", cwd=workspace)
+    _commit(workspace, "base.txt", "master's base", "chore: change base")
+    _git("push", "--quiet", "origin", "master", cwd=workspace)
+    _run_to_the_agent(workspace)
+    _rebase_as_the_agent(workspace, {"base.txt": "both bases"})
+    # The agent folds the second commit into the first.
+    editor = {**os.environ, "GIT_SEQUENCE_EDITOR": "sed -i '2s/^pick/fixup/'"}
+    subprocess.run(
+        ["git", "rebase", "--quiet", "-i", "origin/master"],
+        cwd=workspace,
+        env=editor,
+        capture_output=True,
+        check=True,
+    )
+
+    result = _step("apply-to-working.sh", workspace)
+
+    assert result.returncode == 0, result.stderr
+    assert f"{_NOTHING_MISSING}  {squashed}\n" in result.stderr
+    assert "already holds" not in result.stderr
+    assert (workspace / "second.txt").read_text() == "second"
+
+
+def test_a_commit_that_was_skipped_beside_those_the_target_holds_is_not_applied(workspace):
+    held = _put_into_the_target(workspace, "with the same patches")
+    _run_to_the_agent(workspace)
+    skipped = _git("log", "-1", "--format=%h %s", "feature", cwd=workspace)
+    _rebase_as_the_agent(workspace, {})
+
+    result = _step("apply-to-working.sh", workspace)
+
+    assert result.returncode == 1
+    assert (
+        f"already holds their changes. Nothing was applied and nothing is pushed.\n  {skipped}\n"
+        in result.stderr
+    )
+    also = (
+        "These are also not on the rebased branch as commits of their own, but git shows that "
+        "none of their changes is missing:\n"
+    ) + "".join(f"  {commit}\n" for commit in held)
+    assert also in result.stderr
+
+
+def test_a_resolved_conflict_is_applied_with_what_the_caller_committed_on_the_copy(workspace):
+    _conflict_with_master(workspace)
+    _run_to_the_agent(workspace)
+    _rebase_as_the_agent(workspace, {"feature.txt": "both"})
+    _commit(workspace, "more.txt", "more", "feat: more")
+
+    result = _step("apply-to-working.sh", workspace)
+
+    assert result.returncode == 0, result.stderr
+    assert "commits of their own" not in result.stderr
+    commits = _git("log", "--format=%s", "origin/master..feature", cwd=workspace)
+    assert commits.splitlines() == ["feat: more", "feat: feature"]
+
+
+def test_what_git_rebased_without_a_conflict_is_applied_as_it_is(workspace):
+    _git("checkout", "--quiet", "feature", cwd=workspace)
+    _commit(workspace, "second.txt", "second", "feat: second")
+    _git("checkout", "--quiet", "master", cwd=workspace)
+    _advance_master(workspace)
+    _git("cherry-pick", "feature~1", cwd=workspace)
+    _git("push", "--quiet", "origin", "master", cwd=workspace)
+    _run_to_the_rebase(workspace)
+    assert json.loads(_step("attempt-rebase.sh", workspace).stdout) == {"status": "clean"}
+    rebased = _git("rev-parse", "HEAD", cwd=workspace)
+    assert f"REBASE_CLEAN_TIP={rebased}\n" in (workspace / ".git" / _STATE).read_text()
+
+    result = _step("apply-to-working.sh", workspace)
+
+    assert result.returncode == 0, result.stderr
+    assert _git("log", "--format=%s", "origin/master..feature", cwd=workspace) == "feat: second"
+
+
+# --- A target that origin does not have -----------------------------------------------------------
+
+
+@pytest.mark.parametrize("target_is", ["nowhere", "in this repository only"])
+def test_a_target_that_origin_does_not_have_stops_the_first_step(workspace, target_is):
+    if target_is == "in this repository only":
+        _git("branch", "release", "master", cwd=workspace)
+
+    result, outputs = _check(workspace, "feature", target="release")
+
+    assert result.returncode == 1
+    assert not outputs
+    missing = "target branch 'release' does not exist on origin. Nothing was changed."
+    assert missing in result.stderr
+    assert "unknown revision" not in result.stderr
+    push = "It exists in this repository only. Push it with 'git push origin release'"
+    assert (push in result.stderr) == (target_is == "in this repository only")
+    assert "name a target that origin has, then run rebase again." in result.stderr.lower()
+    assert _git("branch", "--show-current", cwd=workspace) == "master"
+    assert not (workspace / ".git" / _STATE).exists()
+
+
+def test_a_target_that_was_deleted_on_origin_stops_the_first_step(workspace):
+    _git("push", "--quiet", "origin", "master:release", cwd=workspace)
+    _git("--git-dir", "../remote.git", "branch", "--quiet", "-D", "release", cwd=workspace)
+    # The fetch does not prune, so the reference is still here.
+    assert _git("rev-parse", "--verify", "origin/release", cwd=workspace)
+
+    result, outputs = _check(workspace, "feature", target="release")
+
+    assert result.returncode == 1
+    assert not outputs
+    missing = "target branch 'release' does not exist on origin. Nothing was changed."
+    assert missing in result.stderr
+    assert _git("branch", "--show-current", cwd=workspace) == "master"
+    assert _git("rev-parse", "--verify", "origin/release", cwd=workspace)
+
+
+def test_a_target_that_this_clone_does_not_fetch_is_not_called_missing(workspace):
+    _git("push", "--quiet", "origin", "master:release", cwd=workspace)
+    only_master = "+refs/heads/master:refs/remotes/origin/master"
+    _git("config", "remote.origin.fetch", only_master, cwd=workspace)
+    _git("update-ref", "-d", "refs/remotes/origin/release", cwd=workspace)
+
+    result, outputs = _check(workspace, "feature", target="release")
+
+    assert result.returncode == 1
+    assert not outputs
+    unfetched = (
+        "target branch 'release' is on origin, but this clone does not fetch it. Nothing was "
+        "changed."
+    )
+    assert unfetched in result.stderr
+    assert "does not exist" not in result.stderr
+    # The printed commands let the next run start.
+    commands = re.findall(r"'(git [^']*)'", result.stderr)
+    assert commands == ["git remote set-branches --add origin release", "git fetch origin"]
+    for command in commands:
+        subprocess.run(shlex.split(command), cwd=workspace, capture_output=True, check=True)
+    _advance_master(workspace)
+    _git("push", "--quiet", "--force", "origin", "master:release", cwd=workspace)
+    again = _check(workspace, "feature", target="release")[0]
+    assert again.returncode == 0, again.stderr
+
+
+def test_an_origin_that_cannot_be_asked_for_the_target_stops_the_first_step(
+    workspace, monkeypatch
+):
+    # A `git` that fails on `ls-remote` only, so that the fetch before it passes.
+    shim = workspace.parent / "shim"
+    shim.mkdir()
+    (shim / "git").write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "ls-remote" ]; then echo "fatal: no answer" >&2; exit 128; fi\n'
+        f'exec {shutil.which("git")} "$@"\n'
+    )
+    (shim / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{shim}{os.pathsep}{os.environ['PATH']}")
+
+    result, outputs = _check(workspace, "feature")
+
+    assert result.returncode == 1
+    assert not outputs
+    assert "fatal: no answer" in result.stderr
+    assert "origin could not be asked for the target branch 'master'." in result.stderr
+    assert not (workspace / ".git" / _STATE).exists()
+
+
+# --- Two runs that start together -----------------------------------------------------------------
+#
+# The first step looks for another run and claims the checkout, and the second step makes the
+# copy. Both do it under a lock of the repository; these tests hold that lock themselves.
+
+_LOCK = "artalized-rebase.lock"
+_FIRST_TWO_STEPS = ["check-preconditions.sh", "create-temp-branch.sh"]
+
+
+def _refs_and_checkout(workspace: Path) -> str:
+    """Every ref, what is checked out, and the record of a run when there is one."""
+    record = workspace / ".git" / _STATE
+    return "\n".join(
+        [
+            _git("for-each-ref", "--exclude=refs/remotes/*/HEAD", cwd=workspace),
+            _git("status", "--porcelain", "--branch", "--ignored", cwd=workspace),
+            record.read_text() if record.exists() else "",
+        ]
+    )
+
+
+def _run_step(workspace: Path, script: str) -> subprocess.CompletedProcess:
+    if script == "check-preconditions.sh":
+        return _check(workspace, "feature")[0]
+    return _step(script, workspace)
+
+
+@pytest.mark.parametrize("script", _FIRST_TWO_STEPS)
+def test_a_step_stops_while_the_step_of_another_run_holds_the_repository(
+    workspace, script, monkeypatch
+):
+    _advance_master(workspace)
+    if script == "create-temp-branch.sh":
+        assert _check(workspace, "feature")[0].returncode == 0
+    before = _refs_and_checkout(workspace)
+    monkeypatch.setenv("REBASE_LOCK_WAIT_SECONDS", "1")
+
+    with (workspace / ".git" / _LOCK).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        result = _run_step(workspace, script)
+
+    assert result.returncode == 1
+    assert result.stdout == ""
+    busy = (
+        "another rebase run is starting in this repository right now, and did not finish that "
+        "within 1 seconds. This step changed nothing. Run rebase again."
+    )
+    assert busy in result.stderr
+    assert _refs_and_checkout(workspace) == before
+
+
+@pytest.mark.parametrize("script", _FIRST_TWO_STEPS)
+def test_a_step_waits_for_the_step_of_another_run_and_then_goes_on(workspace, script):
+    _advance_master(workspace)
+    if script == "create-temp-branch.sh":
+        assert _check(workspace, "feature")[0].returncode == 0
+
+    with (workspace / ".git" / _LOCK).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        release = threading.Timer(1, fcntl.flock, (lock, fcntl.LOCK_UN))
+        release.start()
+        result = _run_step(workspace, script)
+        release.join()
+
+    assert result.returncode == 0, result.stderr
+
+
+def test_the_lock_is_one_for_the_repository_and_is_free_after_a_step(workspace):
+    worktree = workspace / ".worktrees" / "feature"
+    _git("worktree", "add", "--quiet", str(worktree), "feature", cwd=workspace)
+    _advance_master(workspace)
+
+    assert _check(workspace, "feature")[0].returncode == 0
+
+    with (workspace / ".git" / _LOCK).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    assert not (worktree / _LOCK).exists()
+
+
+# --- The messages of the first step for a copy that exists ----------------------------------------
+
+
+def test_a_copy_in_the_middle_of_a_rebase_in_a_worktree_says_to_wait(workspace):
+    worktree = workspace / ".worktrees" / "feature"
+    _git("worktree", "add", "--quiet", str(worktree), "feature", cwd=workspace)
+    _conflict_with_master(workspace)
+    assert _check(workspace, "feature", run="run-1")[0].returncode == 0
+    assert _step("create-temp-branch.sh", worktree).returncode == 0
+    assert json.loads(_step("attempt-rebase.sh", worktree).stdout) == {"status": "conflicts"}
+    _begin_rebase_onto_master(worktree)
+    before = _git("for-each-ref", "--exclude=refs/remotes/*/HEAD", cwd=workspace)
+
+    result, outputs = _check(workspace, "feature", run="run-2")
+
+    assert result.returncode == 1
+    assert not outputs
+    taken = (
+        f"branch 'feature-rebase' already exists and is in the middle of a rebase in '{worktree}'. "
+        "Another rebase run is probably resolving conflicts there. Nothing was changed."
+    )
+    assert taken in result.stderr
+    assert "Wait for that run to end. If no run is working there, first end that rebase with " in (
+        result.stderr
+    )
+    assert f"""'git -C "{worktree}" rebase --abort', which discards uncommitted changes""" in (
+        result.stderr
+    )
+    assert _git("for-each-ref", "--exclude=refs/remotes/*/HEAD", cwd=workspace) == before
+    assert _git("branch", "--show-current", cwd=workspace) == "master"
+
+
+def test_a_copy_that_is_checked_out_nowhere_says_to_wait_for_a_run_that_works(workspace):
+    _git("branch", "feature-rebase", "master", cwd=workspace)
+
+    result, _ = _check(workspace, "feature")
+
+    assert result.returncode == 1
+    assert "If a run is still working, wait for it to end." in result.stderr
+
+
+def test_the_way_out_of_a_worktree_works_when_the_source_is_open_elsewhere(workspace):
+    worktree = workspace / ".worktrees" / "feature"
+    _git("worktree", "add", "--quiet", str(worktree), "feature", cwd=workspace)
+    _advance_master(workspace)
+    assert _check(workspace, "feature", run="run-1")[0].returncode == 0
+    assert _step("create-temp-branch.sh", worktree).returncode == 0
+    # The run ended here, and the caller opened the branch in the project folder.
+    _git("checkout", "--quiet", "feature", cwd=workspace)
+
+    result, _ = _check(workspace, "feature", run="run-2")
+
+    assert result.returncode == 1
+    way_out = f"""git -C "{worktree}" checkout --detach"""
+    assert f"first switch that worktree back with '{way_out}'." in result.stderr
+    subprocess.run(shlex.split(way_out), cwd=workspace, capture_output=True, check=True)
+    _git("branch", "-D", "feature-rebase", cwd=workspace)
+    next_run = _check(workspace, "feature", run="run-2")[0]
+    assert next_run.returncode == 0, next_run.stderr
+
+
+@pytest.mark.parametrize("lines_kept", [4, 5])
+def test_a_record_that_lost_its_last_lines_stops_the_apply_with_a_message(workspace, lines_kept):
+    directory = _run_to_the_apply(workspace)
+    record = workspace / ".git" / _STATE
+    record.write_text("".join(record.read_text().splitlines(keepends=True)[:lines_kept]))
+    before = _refs_and_checkout(workspace)
+
+    result = _step("apply-to-working.sh", directory)
+
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert "unbound variable" not in result.stderr
+    lost = ["REBASE_TARGET_BRANCH", "REBASE_TARGET_TIP"][lines_kept - 4]
+    assert (
+        f"the record of the run in '{directory}' is incomplete: it has no {lost}." in result.stderr
+    )
+    assert "Run rebase again; its first step says what to clear, if anything." in result.stderr
+    assert _refs_and_checkout(workspace) == before
+
+
+# --- An ignored file where the rebase writes a file -----------------------------------------------
+
+
+def _ignore(workspace: Path, name: str) -> None:
+    with (workspace / ".git" / "info" / "exclude").open("a") as handle:
+        handle.write(f"{name}\n")
+
+
+@pytest.mark.parametrize("tracked_by", ["the branch", "the target"])
+def test_an_ignored_file_where_the_rebase_writes_stops_the_first_step(workspace, tracked_by):
+    if tracked_by == "the branch":
+        _git("checkout", "--quiet", "feature", cwd=workspace)
+    _commit(workspace, "local.cfg", "tracked", "chore: track the file")
+    if tracked_by == "the target":
+        _git("push", "--quiet", "origin", "master", cwd=workspace)
+        _git("checkout", "--quiet", "feature", cwd=workspace)
+    else:
+        _git("checkout", "--quiet", "master", cwd=workspace)
+        _advance_master(workspace)
+    _ignore(workspace, "local.cfg")
+    (workspace / "local.cfg").write_text("the caller's own")
+    assert _git("status", "--porcelain", cwd=workspace) == ""
+    before = _refs_and_checkout(workspace)
+
+    result, outputs = _check(workspace, "feature")
+
+    assert result.returncode == 1
+    assert not outputs
+    in_the_way = (
+        f"{workspace} holds files that git does not track there, and the run would overwrite or "
+        "delete them, because the run writes a file in the same place: local.cfg."
+    )
+    assert in_the_way in result.stderr
+    assert "Nothing was changed." in result.stderr
+    assert (workspace / "local.cfg").read_text() == "the caller's own"
+    assert _refs_and_checkout(workspace) == before
+    assert not (workspace / ".git" / _STATE).exists()
+
+
+def test_an_ignored_file_made_before_the_rebase_starts_stops_the_run(workspace):
+    _commit(workspace, "local.cfg", "tracked", "chore: track the file")
+    _conflict_with_master(workspace)
+    _ignore(workspace, "local.cfg")
+    _run_to_the_rebase(workspace)
+    (workspace / "local.cfg").write_text("the caller's own")
+    feature = _git("rev-parse", "feature", cwd=workspace)
+
+    result = _step("attempt-rebase.sh", workspace)
+
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert "because the run writes a file in the same place: local.cfg." in result.stderr
+    assert _printed_commands(result.stderr) == _WAY_BACK
+    assert (workspace / "local.cfg").read_text() == "the caller's own"
+    assert _git("rev-parse", "feature", "feature-rebase", cwd=workspace).split() == [feature] * 2
+    assert not (workspace / ".git" / "rebase-merge").exists()
+
+
+def test_an_ignored_file_where_the_rebase_writes_nothing_does_not_stop_the_run(workspace):
+    _ignore(workspace, "other.cfg")
+    (workspace / "other.cfg").write_text("the caller's own")
+
+    directory = _run_to_the_apply(workspace)
+    result = _step("apply-to-working.sh", directory)
+
+    assert result.returncode == 0, result.stderr
+    assert (workspace / "other.cfg").read_text() == "the caller's own"
+
+
+# --- A lost commit whose file was renamed ---------------------------------------------------------
+
+_LINES = [f"line {number}" for number in range(1, 21)]
+
+
+def _lines(**changed: str) -> str:
+    """Twenty lines, with `line5="text"` in the place of the fifth one, and so on."""
+    return "".join(
+        f"{changed.get(f'line{number}', line)}\n" for number, line in enumerate(_LINES, start=1)
+    )
+
+
+def _rename(directory: Path, old: str, new: str, message: str) -> None:
+    _git("mv", old, new, cwd=directory)
+    _git("commit", "--quiet", "-m", message, cwd=directory)
+
+
+def _a_shared_file(workspace: Path) -> None:
+    """Give `master`, and `feature` on top of it, the file that the tests of renames change."""
+    _commit(workspace, "f.txt", _lines(), "chore: add f")
+    _git("push", "--quiet", "origin", "master", cwd=workspace)
+    _git("rebase", "--quiet", "master", "feature", cwd=workspace)
+    _git("checkout", "--quiet", "feature", cwd=workspace)
+
+
+def _lose_through_a_rename(workspace: Path, case: str) -> str:
+    """Set up `case`, take the rebase to its end without the edit of `f.txt`, and return the
+    commit that holds the edit."""
+    _a_shared_file(workspace)
+    if case == "created, edited and renamed by the branch":
+        return _lose_the_edit_of_a_new_file(workspace)
+    _commit(workspace, "f.txt", _lines(line5="feature"), "feat: edit f")
+    edit = _git("log", "-1", "--format=%h %s", cwd=workspace)
+    if case == "renamed by the branch later":
+        _rename(workspace, "f.txt", "h.txt", "feat: rename f")
+    if case == "renamed by the target, conflict elsewhere":
+        _commit(workspace, "base.txt", "feature's base", "feat: change base")
+    _git("checkout", "--quiet", "master", cwd=workspace)
+    if case == "renamed and edited by the target":
+        _git("mv", "f.txt", "g.txt", cwd=workspace)
+        _commit(workspace, "g.txt", _lines(line5="master"), "chore: rename and edit f")
+    elif case == "renamed by the branch later":
+        _commit(workspace, "f.txt", _lines(line5="master"), "chore: edit f")
+    else:
+        _rename(workspace, "f.txt", "g.txt", "chore: rename f")
+        _commit(workspace, "base.txt", "master's base", "chore: change base")
+    _git("push", "--quiet", "origin", "master", cwd=workspace)
+    _run_to_the_agent(workspace)
+    _begin_rebase_onto_master(workspace)
+    editor = {**os.environ, "GIT_EDITOR": "true"}
+    while (workspace / ".git" / "rebase-merge").exists():
+        command = ["rebase", "--skip"]
+        stopped_at = _git("log", "-1", "--format=%s", "REBASE_HEAD", cwd=workspace)
+        if stopped_at != "feat: edit f" and stopped_at != "feat: rename f":
+            (workspace / "base.txt").write_text("both bases")
+            _git("add", "base.txt", cwd=workspace)
+            command = ["rebase", "--continue"]
+        elif stopped_at == "feat: rename f":
+            # Keep the rename, without the edit that was skipped.
+            _git("rm", "--quiet", "--force", "--cached", "f.txt", cwd=workspace)
+            (workspace / "f.txt").unlink(missing_ok=True)
+            (workspace / "h.txt").write_text(_lines(line5="master"))
+            _git("add", "h.txt", cwd=workspace)
+            command = ["rebase", "--continue"]
+        subprocess.run(
+            ["git", *command], cwd=workspace, env=editor, capture_output=True, check=False
+        )
+    if case == "renamed by the target, conflict elsewhere":
+        # The edit applied without a stop, to the new name; drop it from below the last commit.
+        _git("rebase", "--quiet", "--onto", "HEAD~2", "HEAD~1", cwd=workspace)
+    return edit
+
+
+def _lose_the_edit_of_a_new_file(workspace: Path) -> str:
+    """Have the branch add a file, edit it and rename it, and drop the edit after the rebase.
+    Only the commit that renames it says where the file went: the target never had it."""
+    _commit(workspace, "n.txt", _lines(), "feat: add n")
+    _commit(workspace, "n.txt", _lines(line5="feature"), "feat: edit n")
+    edit = _git("log", "-1", "--format=%h %s", cwd=workspace)
+    _rename(workspace, "n.txt", "m.txt", "feat: rename n")
+    _commit(workspace, "base.txt", "feature's base", "feat: change base")
+    _git("checkout", "--quiet", "master", cwd=workspace)
+    _commit(workspace, "base.txt", "master's base", "chore: change base")
+    _git("push", "--quiet", "origin", "master", cwd=workspace)
+    _run_to_the_agent(workspace)
+    _rebase_as_the_agent(workspace, {"base.txt": "both bases"})
+    _git("rebase", "--quiet", "--onto", "HEAD~3", "HEAD~2", cwd=workspace)
+    assert (workspace / "m.txt").read_text() == _lines()
+    return edit
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "created, edited and renamed by the branch",
+        "renamed and edited by the target",
+        "renamed by the branch later",
+        "renamed by the target, conflict elsewhere",
+    ],
+)
+def test_a_lost_commit_is_not_applied_when_its_file_was_renamed(workspace, case):
+    edit = _lose_through_a_rename(workspace, case)
+    feature = _git("rev-parse", "feature", cwd=workspace)
+
+    result = _step("apply-to-working.sh", workspace)
+
+    assert result.returncode == 1, result.stderr
+    assert result.stdout == ""
+    assert "Nothing was applied and nothing is pushed.\n" in result.stderr
+    assert f"\n  {edit}\n" in result.stderr
+    assert _git("rev-parse", "feature", cwd=workspace) == feature
+
+
+def test_a_branch_with_a_rename_that_the_target_took_as_one_commit_may_be_left_out(workspace):
+    _a_shared_file(workspace)
+    _commit(workspace, "f.txt", _lines(line5="feature"), "feat: edit f")
+    _rename(workspace, "f.txt", "h.txt", "feat: rename f")
+    held = _git("log", "--reverse", "--format=%s", "HEAD~2..HEAD", cwd=workspace)
+    _commit(workspace, "base.txt", "feature's base", "feat: change base")
+    _git("checkout", "--quiet", "master", cwd=workspace)
+    _git("merge", "--quiet", "--squash", "feature~1", cwd=workspace)
+    _git("commit", "--quiet", "-m", "feat: squashed", cwd=workspace)
+    _commit(workspace, "base.txt", "master's base", "chore: change base")
+    _git("push", "--quiet", "origin", "master", cwd=workspace)
+    _run_to_the_agent(workspace)
+    _rebase_as_the_agent(workspace, {"base.txt": "both bases"})
+
+    result = _step("apply-to-working.sh", workspace)
+
+    assert result.returncode == 0, result.stderr
+    for subject in held.splitlines():
+        assert f"{subject}\n" in result.stderr
+    assert (workspace / "h.txt").read_text() == _lines(line5="feature")
+
+
+def test_a_branch_on_its_target_is_not_refused_over_a_file_that_it_stopped_tracking(workspace):
+    _commit(workspace, "local.cfg", "shared", "chore: add local.cfg")
+    _git("push", "--quiet", "origin", "master", cwd=workspace)
+    _git("rebase", "--quiet", "master", "feature", cwd=workspace)
+    _git("rm", "--quiet", "--cached", "local.cfg", cwd=workspace)
+    _ignore(workspace, "local.cfg")
+    _git("commit", "--quiet", "-m", "chore: stop tracking local.cfg", cwd=workspace)
+    (workspace / "local.cfg").write_text("my own")
+
+    _run_to_the_rebase(workspace)
+    attempt = _step("attempt-rebase.sh", workspace)
+
+    assert json.loads(attempt.stdout) == {"status": "clean"}, attempt.stderr
+    assert _step("apply-to-working.sh", workspace).returncode == 0
+    assert (workspace / "local.cfg").read_text() == "my own"
+
+
+@pytest.mark.parametrize("script", _FIRST_TWO_STEPS)
+def test_a_lock_file_that_cannot_be_opened_is_said_in_our_words(workspace, script):
+    _advance_master(workspace)
+    if script == "create-temp-branch.sh":
+        assert _check(workspace, "feature")[0].returncode == 0
+        (workspace / ".git" / _LOCK).unlink()
+    # A folder in the place of the file cannot be opened for writing, also by root.
+    (workspace / ".git" / _LOCK).mkdir()
+    before = _refs_and_checkout(workspace)
+
+    result = _run_step(workspace, script)
+
+    assert result.returncode == 1
+    assert result.stdout == ""
+    unopened = (
+        f"the lock '{workspace / '.git' / _LOCK}' could not be taken, so this step cannot tell "
+        "whether another rebase run is starting. It changed nothing."
+    )
+    assert unopened in result.stderr
+    assert _refs_and_checkout(workspace) == before

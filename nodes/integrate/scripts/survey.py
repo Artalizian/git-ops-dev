@@ -26,23 +26,77 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
 
+import branch_topology
 import integration
 import pipeline_ops
 
 _TRUE = ("true", "1", "yes")
 
 
+def _local_branch(name: str) -> str:
+    """Return the local branch that *name* means, or *name* itself when no local branch has it.
+
+    A caller that lists branches with git's short names gives `heads/<name>` for a
+    branch that shares its name with a tag.
+    """
+    source = branch_topology.GitSource(pipeline_ops.workspace_root())
+    return branch_topology.local_branch_name(source, name) or name
+
+
 def _names(raw: Any) -> list[str]:
     if isinstance(raw, list):
         raw = " ".join(str(item) for item in raw)
-    names = [name for name in re.split(r"[\s,\[\]\"']+", str(raw or "")) if name]
+    names = [_local_branch(name) for name in re.split(r"[\s,\[\]\"']+", str(raw or "")) if name]
     if not names:
         raise pipeline_ops.PlanError("no branch was named in 'branches'")
     return list(dict.fromkeys(names))
 
 
+def _commit_of(name: str) -> str:
+    """Return the commit that *name* means: its local branch first, as git reads a tag first."""
+    reference = pipeline_ops.branch_reference(name)
+    is_branch = pipeline_ops.git_status("show-ref", "--verify", "--quiet", reference).returncode == 0
+    return integration.resolve_commit(reference if is_branch else name)
+
+
+def _tree_of_merging(target_sha: str, sha: str) -> str:
+    """Return the tree that merging *sha* into *target_sha* writes, or *sha* when git cannot merge.
+
+    For a merge with conflicts git writes a tree too, with the exit status 1. Its
+    files are what the resolved merge can write, unlike every file of the branch.
+    """
+    merged = pipeline_ops.git_status("merge-tree", "--write-tree", target_sha, sha)
+    return merged.stdout.split()[0] if merged.returncode in (0, 1) else sha
+
+
+def _require_the_result_fits(
+    target: str, target_sha: str, branches: dict[str, dict[str, Any]]
+) -> None:
+    """Refuse the run now when its last step could not fast-forward the checkout of *target*.
+
+    That step runs after every merge, every test and the approval. Where the target
+    is open in a working tree, a file that git does not track there and that is in the
+    place of a file that merging one of the branches would write stops it, so it is
+    looked for here, before anything is merged.
+    """
+    listing = pipeline_ops.git("worktree", "list", "--porcelain")
+    if f"branch {pipeline_ops.branch_reference(target)}" not in listing.splitlines():
+        return
+    directory = pipeline_ops.directory_of(target)
+    for name, branch in branches.items():
+        if branch["unrelated"]:
+            continue
+        tree = _tree_of_merging(target_sha, branch["sha"])
+        try:
+            pipeline_ops.require_nothing_in_the_way_of([tree], directory)
+        except pipeline_ops.PlanError as error:
+            raise pipeline_ops.PlanError(
+                f"merging '{name}' would write over files of yours. {error}"
+            ) from error
+
+
 def _target(raw: Any) -> str:
-    target = str(raw or "").strip() or _mainline()
+    target = _local_branch(str(raw or "").strip() or _mainline())
     if pipeline_ops.git_status(
         "show-ref", "--verify", "--quiet", f"refs/heads/{target}"
     ).returncode:
@@ -61,7 +115,7 @@ def _survey(names: list[str], target: str, target_sha: str) -> dict[str, dict[st
     """Return, per branch, its commit, its changed files and what it collides with."""
     branches = {}
     for name in names:
-        sha = integration.resolve_commit(name)
+        sha = _commit_of(name)
         base = integration.merge_base(target_sha, sha)
         branches[name] = {
             "sha": sha,
@@ -161,6 +215,8 @@ def main() -> None:
         order = _order(branches)
         report = _report(target, branches, order)
         check_only = str(payload.get("check_only")).strip().lower() in _TRUE
+        if not check_only:
+            _require_the_result_fits(target, target_sha, branches)
         integration.save_state(
             {
                 "key": key,

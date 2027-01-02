@@ -520,7 +520,7 @@ def _tree_paths(tree: str) -> tuple[set[str], set[str]]:
     return files, submodules
 
 
-def _merged_tree(target: str, source: str) -> str:
+def merged_tree(target: str, source: str) -> str:
     """Return the tree that merging *source* into *target* gives, or an empty string.
 
     Empty means that git cannot compute it: the two conflict, or this git is too
@@ -544,7 +544,7 @@ def _paths_the_run_brings(plan: dict[str, Any], top: Path) -> tuple[set[str], se
     """
     source = branch_reference(str(plan["source"]))
     target = branch_reference(str(plan["target"]))
-    merged = _merged_tree(target, source)
+    merged = merged_tree(target, source)
     trees = [target, merged] if merged else [target]
     if not merged or plan["operation"] == REBASE:
         trees.append(source)
@@ -556,14 +556,19 @@ def _paths_the_run_brings(plan: dict[str, Any], top: Path) -> tuple[set[str], se
         submodules |= tree_submodules
     if plan["operation"] == REBASE:
         onto, replayed = (source, target) if plan["direction"] == UPDATE else (target, source)
-        files |= _listed(
-            # With `log.showSignature`, git would print the check of a signature
-            # in front of a path.
-            "log", "--no-show-signature", "--format=", "--name-only", "--no-renames",
-            "--ignore-submodules=all", "-z", f"{onto}..{replayed}",
-            directory=top,
-        )
+        files |= _paths_of_replayed_commits(onto, replayed, top)
     return files, submodules
+
+
+def _paths_of_replayed_commits(onto: str, replayed: str, top: Path) -> set[str]:
+    """Return every path that a commit of *replayed* that *onto* does not have touches."""
+    return _listed(
+        # With `log.showSignature`, git would print the check of a signature
+        # in front of a path.
+        "log", "--no-show-signature", "--format=", "--name-only", "--no-renames",
+        "--ignore-submodules=all", "-z", f"{onto}..{replayed}",
+        directory=top,
+    )
 
 
 def _occupied(directory: Path, path: str) -> str:
@@ -628,20 +633,24 @@ def _entries_below(directory: Path, folder: str) -> set[str]:
     return found
 
 
+def _submodules_of(directory: Path) -> list[str]:
+    """Return the paths of the submodules in the index of the checkout at *directory*."""
+    entries = (
+        entry.split("\t", 1)
+        for entry in _listed("ls-files", "--stage", "-z", directory=directory)
+    )
+    return [path for head, path in entries if head.startswith("160000 ")]
+
+
 def _submodules_replaced(directory: Path, paths: set[str]) -> list[str]:
     """Return the submodules in the index of *directory* that a file of *paths* takes the place of.
 
     A file takes it when it is at the path of the submodule or of a folder above it.
     """
-    entries = (
-        entry.split("\t", 1)
-        for entry in _listed("ls-files", "--stage", "-z", directory=directory)
-    )
     return [
         path
-        for head, path in entries
-        if head.startswith("160000 ")
-        and (path in paths or any(parent.as_posix() in paths for parent in Path(path).parents))
+        for path in _submodules_of(directory)
+        if path in paths or any(parent.as_posix() in paths for parent in Path(path).parents)
     ]
 
 
@@ -652,14 +661,22 @@ def _own_in_submodule(directory: Path, submodule: str) -> set[str]:
     to a repository that is kept elsewhere, so only the files that it does not
     track are lost. A submodule that was never filled has no `.git`, and git run
     there would answer for the outer repository.
+
+    Git lists nothing below a submodule of the submodule, so each of those is
+    looked into in the same way.
     """
     repository = directory / submodule / ".git"
     if repository.is_dir():
         return {f"{submodule}/"}
-    if repository.is_file():
-        own = _listed("ls-files", "--others", "-z", directory=directory / submodule)
-        return {f"{submodule}/{path}" for path in own}
-    return _entries_below(directory, submodule) if _is_folder(directory / submodule) else set()
+    if not repository.is_file():
+        return _entries_below(directory, submodule) if _is_folder(directory / submodule) else set()
+    own = {
+        f"{submodule}/{path}"
+        for path in _listed("ls-files", "--others", "-z", directory=directory / submodule)
+    }
+    for inner in _submodules_of(directory / submodule):
+        own |= _own_in_submodule(directory, f"{submodule}/{inner}")
+    return own
 
 
 def files_in_the_way(directory: Path, paths: set[str], submodules: set[str]) -> list[str]:
@@ -705,9 +722,79 @@ def files_in_the_way(directory: Path, paths: set[str], submodules: set[str]) -> 
 def require_nothing_in_the_way(plan: dict[str, Any], directory: Path) -> None:
     """Refuse *plan* when writing in *directory* would overwrite a file git does not track there."""
     top = Path(git("rev-parse", "--show-toplevel", directory=directory).rstrip("\n"))
-    brought = _paths_the_run_brings(plan, top)
+    _refuse_files_in_the_way(top, *_paths_the_run_brings(plan, top))
+
+
+def require_nothing_in_the_way_of_rebase(directory: Path, onto: str, branch: str) -> None:
+    """Refuse when rebasing *branch* onto *onto* in *directory* would overwrite such a file.
+
+    Both are given as git resolves them, a full reference or a commit. The rebase
+    checks out *onto* and then each commit of *branch* that it replays, and the
+    run has *branch* itself checked out before and after. A branch that is on top
+    of *onto* with no merge commit in between is up to date: git writes nothing
+    then, and only *branch* is checked out.
+    """
+    top = Path(git("rev-parse", "--show-toplevel", directory=directory).rstrip("\n"))
+    files: set[str] = set()
+    submodules: set[str] = set()
+    up_to_date = _is_up_to_date(onto, branch, top)
+    trees = (branch,) if up_to_date else (onto, branch, merged_tree(onto, branch))
+    for tree in filter(None, trees):
+        tree_files, tree_submodules = _tree_paths(tree)
+        files |= tree_files
+        submodules |= tree_submodules
+    if not up_to_date:
+        files |= _paths_of_replayed_commits(onto, branch, top)
+    _refuse_files_in_the_way(top, files, submodules)
+
+
+def _is_up_to_date(onto: str, branch: str, top: Path) -> bool:
+    """Say whether rebasing *branch* onto *onto* leaves every commit as it is."""
+    on_top = git_status("merge-base", "--is-ancestor", onto, branch, directory=top)
+    merges = git_status("rev-list", "--merges", "--max-count=1", f"{onto}..{branch}", directory=top)
+    return on_top.returncode == 0 and merges.returncode == 0 and not merges.stdout
+
+
+def require_nothing_in_the_way_of(trees: list[str], directory: Path) -> None:
+    """Refuse to write one of *trees* into *directory* over a file git does not track there.
+
+    For a run that writes no land or update plan: it names the commits or trees
+    whose files it puts into the checkout.
+    """
+    top = Path(git("rev-parse", "--show-toplevel", directory=directory).rstrip("\n"))
+    files: set[str] = set()
+    submodules: set[str] = set()
+    for tree in trees:
+        tree_files, tree_submodules = _tree_paths(tree)
+        files |= tree_files
+        submodules |= tree_submodules
+    _refuse_files_in_the_way(top, files, submodules)
+
+
+def require_nothing_in_the_way_of_switch(ref: str, directory: Path) -> None:
+    """Refuse to switch the checkout at *directory* to *ref* over a file git does not track.
+
+    A switch writes only what differs between `HEAD` and *ref*, so a file that
+    is the same in both stays as it is, also one that the index no longer holds.
+    Without a commit at `HEAD` it writes every file.
+    """
+    top = Path(git("rev-parse", "--show-toplevel", directory=directory).rstrip("\n"))
+    files, submodules = _tree_paths(ref)
+    if git_status("rev-parse", "--verify", "--quiet", "HEAD", directory=top).returncode == 0:
+        differing = _listed(
+            # A setting of the user's can hide a submodule from `git diff`.
+            "diff", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", "HEAD", ref,
+            directory=top,
+        )
+        files &= differing
+        submodules &= differing
+    _refuse_files_in_the_way(top, files, submodules)
+
+
+def _refuse_files_in_the_way(top: Path, paths: set[str], submodules: set[str]) -> None:
+    """Raise with the files in the checkout at *top* that are in the way of *paths*."""
     try:
-        files = files_in_the_way(top, *brought)
+        files = files_in_the_way(top, paths, submodules)
     except OSError as error:
         folder = Path(error.filename).parent if error.filename else top
         raise PlanError(

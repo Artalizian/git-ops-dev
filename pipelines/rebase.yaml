@@ -131,7 +131,13 @@ pipeline:
       script: |
         printf '{"prompt": "Approve force-push to remote? (yes/no):", "type": "choice", "choices": ["yes", "no"]}' > "$ARTALIZED_DIALOG_DIR/request.json"
         until [ -f "$ARTALIZED_DIALOG_DIR/response.json" ]; do sleep 0.1; done
-        python3 -c "import json,os; f=os.environ['ARTALIZED_DIALOG_DIR']+'/response.json'; d=json.load(open(f)); os.unlink(f); print(d['response'])"
+        answer="$(python3 -c "import json,os; f=os.environ['ARTALIZED_DIALOG_DIR']+'/response.json'; d=json.load(open(f)); os.unlink(f); print(d['response'])")"
+        echo "$answer"
+        # Failing here is what keeps the push step from running.
+        if [ "$answer" != "yes" ]; then
+          echo "Push not approved, so nothing was pushed. The source branch is rebased in this repository; to push it later, run 'git push --force-with-lease origin <source branch>'." >&2
+          exit 1
+        fi
       outputs:
         output: "stdout"
       input:
